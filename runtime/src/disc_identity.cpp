@@ -288,16 +288,22 @@ DiscIdentity identify_disc(const fs::path& path,
             if (v.expected_serial_given) {
                 const std::string serial_id = uppercase_ascii(expected_serial);
                 std::string exe_id = serial_id;
-                if (serial_id.size() == 10 && serial_id[4] == '-')
+                std::string exe_id_compact;
+                if (serial_id.size() == 10 && serial_id[4] == '-') {
                     exe_id = serial_id.substr(0, 4) + "_" +
                              serial_id.substr(5, 3) + "." +
                              serial_id.substr(8, 2);
+                    std::string nodash = serial_id;
+                    nodash.erase(4, 1);
+                    exe_id_compact = nodash.substr(0, nodash.size() - 1);
+                }
                 auto contains = [&](const std::string& needle) {
                     if (needle.empty() || needle.size() > scan.size()) return false;
                     return std::search(scan.begin(), scan.end(),
                         needle.begin(), needle.end()) != scan.end();
                 };
                 v.serial_matches = contains(serial_id) || contains(exe_id) ||
+                    contains(exe_id_compact) ||
                     (!v.detected_serial.empty() &&
                      v.detected_serial == serial_id);
             }
@@ -368,15 +374,21 @@ DiscIdentity identify_disc(const fs::path& path,
             // Match either the game-id form (SCUS-94236) or the EXE form (SCUS_942.36).
             const std::string serial_id = uppercase_ascii(expected_serial);
             std::string exe_id = serial_id;  // SCUS-94236 -> SCUS_942.36
-            if (serial_id.size() == 10 && serial_id[4] == '-')
+            std::string exe_id_compact;      // SLUS-P0120 -> SLUSP012 (dashless prefix)
+            if (serial_id.size() == 10 && serial_id[4] == '-') {
                 exe_id = serial_id.substr(0, 4) + "_" + serial_id.substr(5, 3) + "." +
                          serial_id.substr(8, 2);
+                std::string nodash = serial_id;
+                nodash.erase(4, 1);                    // SLUSP0120
+                exe_id_compact = nodash.substr(0, nodash.size() - 1);  // SLUSP012
+            }
             auto contains = [&](const std::string& needle) {
                 if (needle.empty() || needle.size() > scan.size()) return false;
                 return std::search(scan.begin(), scan.end(), needle.begin(), needle.end()) !=
                        scan.end();
             };
-            v.serial_matches = contains(serial_id) || contains(exe_id);
+            v.serial_matches = contains(serial_id) || contains(exe_id) ||
+                               contains(exe_id_compact);
             if (!v.serial_matches && !v.detected_serial.empty() &&
                 v.detected_serial == serial_id)
                 v.serial_matches = true;  // boot line agrees even if the literal bytes differ

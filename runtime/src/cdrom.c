@@ -169,12 +169,24 @@ static uint64_t s_ring_dropped;   /* unread slot overwritten: guest a ring behin
 #define RB_ (s_data_fifo)
 static int rb_available(void) { return RB_.size > 0 && RB_.pos < RB_.size; }
 
+static void load_data_fifo_ex(int requested, int force);
+
 /* An explicit BFRD request may reload the retained announced sector after
  * software clears the FIFO. Automatic refills consume each new slot once. */
 static void load_data_fifo(int requested) {
+    load_data_fifo_ex(requested, 0);
+}
+
+/* force=1: a new data-ready INT1 generation installs its announced slot even
+ * if the previous sector's tail is still unread. Some drivers (e.g. DW7 FMV)
+ * read only header+user data (2060 of 2340 raw bytes) and never drain the ECC
+ * tail; refusing to swap then strands every subsequent sector and starves the
+ * decoder. On hardware the sector buffer is the drive's and each INT1 presents
+ * the newest buffered sector, so the newest slot must win. */
+static void load_data_fifo_ex(int requested, int force) {
     CdSectorBuf *sector = &s_sector_ring[s_ring_read];
-    if (!(request_reg & CDROM_REQUEST_BFRD) || rb_available() ||
-        sector->size <= 0 || (!requested && sector->pos >= sector->size)) return;
+    if (!(request_reg & CDROM_REQUEST_BFRD) || (!force && rb_available()) ||
+        sector->size <= 0 || (!requested && !force && sector->pos >= sector->size)) return;
     s_data_fifo = *sector;
     s_data_fifo.pos = 0;
     sector->pos = sector->size;
@@ -1890,9 +1902,11 @@ static int deliver_read_sector(void) {
     if (!delivered) return 0;
     response_clear();
     response_push(stat_reg);
-    /* Delivered immediately: this INT1 announces the slot just filled. */
+    /* Delivered immediately: this INT1 announces the slot just filled.
+     * force=1: the newest sector must reach the port even if the driver left
+     * the previous sector's ECC tail unread (DW7-style partial consumption). */
     s_ring_read = s_ring_write;
-    load_data_fifo(0);
+    load_data_fifo_ex(0, 1);
     set_irq(CDIRQ_DATA_READY);
     fire_cdrom_irq();
     s_dataready_fires++;
@@ -2792,7 +2806,7 @@ static void present_pending_dataready(void) {
     response_clear();
     response_push(pending_dataready_stat);
     s_ring_read = pending_dataready_slot;   /* the slot this INT1 announced */
-    load_data_fifo(0);
+    load_data_fifo_ex(0, 1);               /* force: newest INT1 slot wins */
     set_irq(CDIRQ_DATA_READY);
     fire_cdrom_irq();
     cd_timing_arm_irq(timing_seq);
