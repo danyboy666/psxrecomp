@@ -6,6 +6,7 @@
 #include "host_osd.h"
 #include "psx_rewind.h"
 #include "psx_savestate_menu.h"
+#include "psx_shortcut_menu.h"
 #include "psx_sdl.h"
 
 #include <stdio.h>
@@ -422,6 +423,7 @@ int host_volume_adjust(int delta) {
 int host_osd_needs_present(void) {
     if (psx_rewind_needs_present()) return 1;
     if (psx_savestate_menu_needs_present()) return 1;
+    if (psx_shortcut_menu_needs_present()) return 1;
 #if !HOST_OSD_VISUAL
     return 0;
 #else
@@ -533,6 +535,12 @@ void host_osd_draw_sdl(struct SDL_Renderer *renderer) {
             y = lh - (int)((float)dh * slide + 0.5f);
             sdl_blit_argb(renderer, &s_sdl_rw_tex, &s_sdl_rw_tw, &s_sdl_rw_th,
                           px, w, h, 0, y, dw, dh);
+        }
+        if (psx_shortcut_menu_overlay_image(&px, &w, &h) && px) {
+            int lw = 640, lh = 480;
+            sdl_logical_size(renderer, &lw, &lh);
+            sdl_blit_argb(renderer, &s_sdl_ssm_tex, &s_sdl_ssm_tw,
+                          &s_sdl_ssm_th, px, w, h, 0, 0, lw, lh);
         }
         if (psx_savestate_menu_overlay_image(&px, &w, &h) && px) {
             int lw = 640, lh = 480;

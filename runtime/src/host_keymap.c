@@ -112,6 +112,8 @@ static void apply_defaults(void) {
         add_bind(HOST_KEYMAP_TURBO_TOGGLE, (int)SDLK_F9, (int)SDL_SCANCODE_F9, 0);
     if (want_default(HOST_KEYMAP_CAPTURE_MARK))
         add_bind(HOST_KEYMAP_CAPTURE_MARK, (int)SDLK_m, (int)SDL_SCANCODE_M, KMOD_CTRL);
+    if (want_default(HOST_KEYMAP_SHORTCUT_MENU))
+        add_bind(HOST_KEYMAP_SHORTCUT_MENU, (int)SDLK_F1, (int)SDL_SCANCODE_F1, 0);
 }
 
 /* Parse one "Ctrl+Alt+PageUp" token into key+mods. */
@@ -172,6 +174,7 @@ static HostKeymapAction action_for_key(const char *name) {
     if (ieq(name, "Scanlines")) return HOST_KEYMAP_SCANLINES;
     if (ieq(name, "TurboToggle")) return HOST_KEYMAP_TURBO_TOGGLE;
     if (ieq(name, "CaptureMark")) return HOST_KEYMAP_CAPTURE_MARK;
+    if (ieq(name, "ShortcutMenu")) return HOST_KEYMAP_SHORTCUT_MENU;
     return HOST_KEYMAP_ACTION_COUNT;
 }
 

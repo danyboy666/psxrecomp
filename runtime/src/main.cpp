@@ -36,6 +36,7 @@
 #include "savestate.h"
 #include "psx_rewind.h"
 #include "psx_savestate_menu.h"
+#include "psx_shortcut_menu.h"
 #include "host_osd.h"
 #include "local_mouse_sdl.h"
 #include "pad_external_input.h"
@@ -8476,6 +8477,342 @@ static void savestate_menu_host_pause_loop(void) {
     savestate_input_guard_arm();
 }
 
+/* ---- In-game shortcut menu (F1) -------------------------------------------
+ * Quick actions + a virtual memory-card manager. Opens over the game, pauses
+ * the guest (same host-pause path as the save-state browser), and is drawn
+ * through the full-screen host-overlay slot (see psx_shortcut_menu.c). */
+static int   shortcut_menu_open = 0;
+static int   shortcut_menu_ignore_toggle_release = 0;
+static SDL_Keycode shortcut_menu_open_key = 0;
+
+extern "C" int cdrom_disc_roster_count(void);
+extern "C" int cdrom_disc_selected(void);
+extern "C" int cdrom_disc_select(int index_1based);
+
+static void shortcut_menu_close(void)
+{
+    shortcut_menu_open = 0;
+    psx_shortcut_menu_set_open(0);
+    host_osd_push("Menu closed", 800);
+}
+
+static void shortcut_menu_sync(void)
+{
+    float st = 0.0f;
+    int scan = psx_video_get_scanlines(&st);
+    int fs = (g_fullscreen || s_window_fullscreen.mode) ? 1 : 0;
+    int dc = cdrom_disc_roster_count();
+    int dm = cdrom_disc_selected();
+    const char *p0 = NULL, *p1 = NULL;
+    psx_shortcut_menu_set_status(scan, g_manual_turbo_latched, fs,
+                                 dc > 0 ? dc : 1, dm > 0 ? dm : 1);
+    (void)memcard_debug_info(0, &p0, NULL, NULL, NULL);
+    (void)memcard_debug_info(1, &p1, NULL, NULL, NULL);
+    psx_shortcut_menu_set_memcard_paths(p0, p1);
+    psx_shortcut_menu_refresh();
+}
+
+static void shortcut_menu_toggle(SDL_Keycode opened_by_key)
+{
+    psx_local_mouse_reset();
+    if (psx_rewind_is_open() || savestate_menu_open)
+        return;
+    if (shortcut_menu_open) {
+        shortcut_menu_close();
+        return;
+    }
+    shortcut_menu_open = 1;
+    shortcut_menu_ignore_toggle_release = 1;
+    shortcut_menu_open_key = opened_by_key;
+    shortcut_menu_sync();
+    psx_shortcut_menu_set_open(1);
+}
+
+/* --- memory-card import/export (SDL file dialog) --- */
+struct ShortcutDialogPick { char path[1024]; int done; };
+static void SDLCALL shortcut_dialog_cb(void *user, const char *const *files,
+                                       int filter)
+{
+    ShortcutDialogPick *p = (ShortcutDialogPick *)user;
+    (void)filter;
+    if (files && files[0])
+        std::snprintf(p->path, sizeof(p->path), "%s", files[0]);
+    p->done = 1;
+}
+
+static int shortcut_pick_file(int save, const char *defname, char *out, size_t cap)
+{
+    ShortcutDialogPick pick;
+    SDL_DialogFileFilter filt[1];
+    Uint64 t0;
+    std::memset(&pick, 0, sizeof(pick));
+    filt[0].name = "Memory card (.mcd)";
+    filt[0].pattern = "mcd";
+    if (save)
+        SDL_ShowSaveFileDialog(shortcut_dialog_cb, &pick, sdl_window, filt, 1, defname);
+    else
+        SDL_ShowOpenFileDialog(shortcut_dialog_cb, &pick, sdl_window, filt, 1, NULL, false);
+    t0 = SDL_GetTicks();
+    while (!pick.done && SDL_GetTicks() - t0 < 120000) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) { (void)psx_local_mouse_event(ev); }
+        SDL_Delay(10);
+    }
+    if (!pick.done || !pick.path[0]) return 0;
+    std::snprintf(out, cap, "%s", pick.path);
+    return 1;
+}
+
+static void shortcut_mc_import(int slot)
+{
+    char path[1024];
+    uint8_t *buf;
+    size_t n;
+    FILE *f;
+    if (!shortcut_pick_file(0, NULL, path, sizeof(path))) {
+        host_osd_push("Import cancelled", 1200);
+        return;
+    }
+    f = fopen(path, "rb");
+    if (!f) { host_osd_push("Open failed", 1500); return; }
+    buf = (uint8_t *)malloc(MEMCARD_SIZE);
+    if (!buf) { fclose(f); host_osd_push("Import failed", 1500); return; }
+    n = fread(buf, 1, MEMCARD_SIZE, f);
+    fclose(f);
+    if (n != MEMCARD_SIZE) { free(buf); host_osd_push("Not a 128 KB .mcd", 1800); return; }
+    if (memcard_import_raw(slot, buf) != 0)
+        host_osd_push("Import failed", 1500);
+    else
+        host_osd_push("Card imported", 1500);
+    free(buf);
+}
+
+static void shortcut_mc_export(int slot)
+{
+    uint8_t *buf = (uint8_t *)malloc(MEMCARD_SIZE);
+    char path[1024];
+    FILE *f;
+    if (!buf) return;
+    if (memcard_export_raw(slot, buf) != 0) {
+        free(buf);
+        host_osd_push("No card in slot", 1500);
+        return;
+    }
+    if (!shortcut_pick_file(1, "card.mcd", path, sizeof(path))) {
+        free(buf);
+        host_osd_push("Export cancelled", 1200);
+        return;
+    }
+    f = fopen(path, "wb");
+    if (!f) { free(buf); host_osd_push("Open failed", 1500); return; }
+    if (fwrite(buf, 1, MEMCARD_SIZE, f) == MEMCARD_SIZE) {
+        fclose(f);
+        host_osd_push("Card exported", 1500);
+    } else {
+        fclose(f);
+        host_osd_push("Export failed", 1500);
+    }
+    free(buf);
+}
+
+static void shortcut_mc_format(int slot)
+{
+    const char *path = NULL;
+    if (memcard_debug_info(slot, &path, NULL, NULL, NULL) != 0 || !path || !path[0]) {
+        host_osd_push("No card path", 1500);
+        return;
+    }
+    if (memcard_format_file(path) == 0) {
+        memcard_reload_bound();
+        host_osd_push("Card formatted", 1500);
+    } else {
+        host_osd_push("Format failed", 1500);
+    }
+}
+
+static void shortcut_menu_activate(void)
+{
+    switch (psx_shortcut_menu_action()) {
+    case PSM_ACT_QUICK_SAVE:
+        host_osd_push(savestate_request_save(0) ? "Saving to slot 1" : "Save unavailable", 1400);
+        break;
+    case PSM_ACT_QUICK_LOAD:
+        host_osd_push(savestate_request_load(0) ? "Loading slot 1" : "No save in slot 1", 1400);
+        break;
+    case PSM_ACT_SAVE_MENU:
+        shortcut_menu_close();
+        savestate_menu_toggle(0);
+        break;
+    case PSM_ACT_MEMCARDS:
+        psx_shortcut_menu_set_page(1);
+        break;
+    case PSM_ACT_DISC: {
+        int dc = cdrom_disc_roster_count();
+        if (dc > 1) {
+            int cur = cdrom_disc_selected();
+            int next = (cur >= dc) ? 1 : cur + 1;
+            int rc = cdrom_disc_select(next);
+            host_osd_push(rc == 0 ? "Disc changed" : "Disc change unavailable", 1500);
+        } else {
+            host_osd_push("Only one disc configured", 1500);
+        }
+        shortcut_menu_sync();
+        break;
+    }
+    case PSM_ACT_SCANLINES: {
+        float st = 0.0f;
+        int on = psx_video_get_scanlines(&st);
+        psx_video_set_scanlines(on ? 0 : 1, st > 0.0f ? st : 0.5f);
+        shortcut_menu_sync();
+        break;
+    }
+    case PSM_ACT_FASTFWD:
+        fast_forward_toggle_flip();
+        shortcut_menu_sync();
+        break;
+    case PSM_ACT_FULLSCREEN: {
+        const int target = s_window_fullscreen.mode ? 0 : (g_fullscreen ? g_fullscreen : 1);
+        psx_window_fullscreen_set(sdl_window, &s_window_fullscreen, target);
+        shortcut_menu_sync();
+        break;
+    }
+    case PSM_ACT_QUIT:
+        shortcut_menu_close();
+        psx_crash_trace_set_exit_origin("menu_quit");
+        shutdown_runtime();
+        std::exit(0);
+        break;
+    case PSM_ACT_MC_FORMAT1: shortcut_mc_format(0); shortcut_menu_sync(); break;
+    case PSM_ACT_MC_FORMAT2: shortcut_mc_format(1); shortcut_menu_sync(); break;
+    case PSM_ACT_MC_IMPORT1: shortcut_mc_import(0); shortcut_menu_sync(); break;
+    case PSM_ACT_MC_EXPORT1: shortcut_mc_export(0); shortcut_menu_sync(); break;
+    case PSM_ACT_MC_IMPORT2: shortcut_mc_import(1); shortcut_menu_sync(); break;
+    case PSM_ACT_MC_EXPORT2: shortcut_mc_export(1); shortcut_menu_sync(); break;
+    case PSM_ACT_MC_BACK:
+        psx_shortcut_menu_set_page(0);
+        break;
+    default:
+        break;
+    }
+}
+
+static void shortcut_menu_handle_key(SDL_Keycode key, SDL_Scancode scancode,
+                                     int mod, int repeat)
+{
+    (void)mod;
+    if (repeat)
+        return;
+    if (shortcut_menu_open_key && key == shortcut_menu_open_key)
+        return;
+    if (host_keymap_match_event(HOST_KEYMAP_SHORTCUT_MENU, (int)key,
+                                (int)scancode, mod) ||
+        key == SDLK_ESCAPE || key == SDLK_BACKSPACE) {
+        if (psx_shortcut_menu_page() == 1)
+            psx_shortcut_menu_set_page(0);
+        else
+            shortcut_menu_close();
+    } else if (key == SDLK_UP || key == SDLK_LEFT) {
+        psx_shortcut_menu_move(-1);
+    } else if (key == SDLK_DOWN || key == SDLK_RIGHT) {
+        psx_shortcut_menu_move(+1);
+    } else if (key == SDLK_RETURN || key == SDLK_SPACE || key == SDLK_KP_ENTER) {
+        shortcut_menu_activate();
+    }
+}
+
+static void shortcut_menu_poll_nav(uint32_t now_ms)
+{
+    static int prev_confirm, prev_cancel, prev_toggle;
+    static int held_dir, last_step_ms;
+    int prev = 0, next = 0, confirm = 0, cancel = 0;
+    SDL_GameController *h = g_players[0].handle;
+    if (h) {
+        const Sint16 ly = SDL_GameControllerGetAxis(h, SDL_CONTROLLER_AXIS_LEFTY);
+        const int dz = 16000;
+        if (SDL_GameControllerGetButton(h, SDL_CONTROLLER_BUTTON_DPAD_UP) || ly < -dz)
+            prev = 1;
+        if (SDL_GameControllerGetButton(h, SDL_CONTROLLER_BUTTON_DPAD_DOWN) || ly > dz)
+            next = 1;
+        if (SDL_GameControllerGetButton(h, SDL_CONTROLLER_BUTTON_A))
+            confirm = 1;
+        if (SDL_GameControllerGetButton(h, SDL_CONTROLLER_BUTTON_B))
+            cancel = 1;
+    }
+    (void)prev_toggle;
+    if (confirm && !prev_confirm) shortcut_menu_activate();
+    if (cancel && !prev_cancel) {
+        if (psx_shortcut_menu_page() == 1)
+            psx_shortcut_menu_set_page(0);
+        else
+            shortcut_menu_close();
+    }
+    prev_confirm = confirm;
+    prev_cancel = cancel;
+
+    if (!shortcut_menu_open)
+        return;
+    {
+        int dir = next ? +1 : prev ? -1 : 0;
+        if (!dir) { held_dir = 0; return; }
+        if (dir != held_dir || (int32_t)(now_ms - (uint32_t)last_step_ms) >= 160) {
+            psx_shortcut_menu_move(dir);
+            held_dir = dir;
+            last_step_ms = (int)now_ms;
+        }
+    }
+}
+
+static void shortcut_menu_host_pause_loop(void)
+{
+    jogcon_ffb_neutral_all();
+    psx_local_mouse_begin(sdl_window, false);
+    psx_local_mouse_reset();
+    freeze_heartbeat_set_paused(1);
+    while (shortcut_menu_open) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            (void)psx_local_mouse_event(ev);
+            if (ev.type == SDL_QUIT) {
+                psx_crash_trace_set_exit_origin("sdl_window_close");
+                shutdown_runtime();
+                std::exit(0);
+            } else if (ev.type == SDL_CONTROLLERDEVICEADDED) {
+                refresh_player_devices();
+            } else if (ev.type == SDL_CONTROLLERDEVICEREMOVED) {
+                close_controller();
+                refresh_player_devices();
+            } else if (ev.type == SDL_KEYDOWN) {
+#if defined(PSX_SDL3)
+                const SDL_Keymod mod = ev.key.mod;
+                const SDL_Keycode key = ev.key.key;
+                const SDL_Scancode scancode = ev.key.scancode;
+                const int repeat = ev.key.repeat ? 1 : 0;
+#else
+                const Uint16 mod = ev.key.keysym.mod;
+                const SDL_Keycode key = ev.key.keysym.sym;
+                const SDL_Scancode scancode = ev.key.keysym.scancode;
+                const int repeat = ev.key.repeat ? 1 : 0;
+#endif
+                shortcut_menu_handle_key(key, scancode, (int)mod, repeat);
+            } else if (ev.type == SDL_KEYUP) {
+#if defined(PSX_SDL3)
+                const SDL_Keycode key = ev.key.key;
+#else
+                const SDL_Keycode key = ev.key.keysym.sym;
+#endif
+                if (shortcut_menu_open_key == key)
+                    shortcut_menu_open_key = 0;
+            }
+        }
+        shortcut_menu_poll_nav((uint32_t)SDL_GetTicks());
+        rewind_pause_present();
+        starvation_watchdog_heartbeat();
+        SDL_Delay(8);
+    }
+    freeze_heartbeat_set_paused(0);
+    savestate_input_guard_arm();
+}
+
 /* Epilogue for netplay admit/pace AFTER all C++ RAII in the present body
  * is destroyed — episode snap load longjmps via psx_netplay_rb_flush_resume and
  * must not cross non-trivial destructors (UB / guest crash). */
@@ -8627,6 +8964,12 @@ static bool drain_host_events() {
                                              (int)mod)) {
                 psx_local_mouse_reset();
                 savestate_menu_toggle(key);
+            }
+            else if (!key_repeat &&
+                     host_keymap_match_event(HOST_KEYMAP_SHORTCUT_MENU,
+                                             (int)key, (int)scancode,
+                                             (int)mod)) {
+                shortcut_menu_toggle(key);
             }
             else if (key == SDLK_c && (mod & KMOD_CTRL)) {
                 std::fprintf(stdout, "[DEBUG] Forzando reinserción de CD...\n");
@@ -8890,6 +9233,8 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
         fast_forward_toggle_poll_buttons();
         psx_rewind_note_frame();
         psx_rewind_present_tick((uint32_t)SDL_GetTicks());
+        if (shortcut_menu_open)
+            shortcut_menu_host_pause_loop();
         if (savestate_menu_open)
             savestate_menu_host_pause_loop();
         if (psx_rewind_is_open())
