@@ -5900,7 +5900,9 @@ static void axes_to_pad_pair(int16_t vx, int16_t vy, uint8_t* obx, uint8_t* oby,
 /* Buttons for a player's selected device (0xFFFF = none pressed). `player` is
  * 1..5 — selects which keybinds.ini section drives a keyboard port. */
 static uint16_t pad_buttons_for(const PlayerInput& p, int player, bool suppress_stick_axes) {
-    if (p.kind == 1) return pad_from_keyboard(player);
+    /* kind==2 with no handle = "controller requested, none connected": fall
+     * back to the keyboard so the game stays playable. */
+    if (p.kind == 1 || (p.kind == 2 && !p.handle)) return pad_from_keyboard(player);
     if (p.kind == 2)
         return controller_pad_buttons(controller_map_for(p), p.handle,
                                       suppress_stick_axes, p.deadzone,
@@ -5928,7 +5930,7 @@ static uint16_t pad_buttons_for(const PlayerInput& p, int player, bool suppress_
  * source. */
 static void pad_sticks_for(const PlayerInput& p, int player, uint8_t out[4]) {
     out[0] = out[1] = out[2] = out[3] = 0x80;
-    if (p.kind == 1) {
+    if (p.kind == 1 || (p.kind == 2 && !p.handle)) {
         /* Keyboard analog: the configurable left/right stick-direction binds
          * (default = arrow keys on the LEFT stick; RIGHT stick unbound), so the
          * old keyboard analog behaviour is preserved unless the user rebinds. */
@@ -6425,7 +6427,7 @@ extern "C" int psx_mod_read_local_pad_sticks(uint32_t player,
 
     PlayerInput& p = g_players[player];
     const bool dev_here = player == 0 && dev_any_input_enabled();
-    const bool attached = p.kind == 1 || (p.kind == 2 && p.handle);
+    const bool attached = p.kind == 1 || p.kind == 2;
     if (!psx_mod_local_input_available(player_valid, attached || dev_here,
                                        netplay, resimulating))
         return 0;
@@ -8623,6 +8625,7 @@ static const char *shortcut_player_name(int p)
         return n ? n : "Controller";
     }
     if (in.kind == 1) return "Keyboard";
+    if (in.kind == 2)  return "Controller (none - keyboard)";
     return "None";
 }
 
@@ -8752,10 +8755,10 @@ static void shortcut_build_rows(int page)
         rows[n++] = { "PLAYER 2 DEVICE", shortcut_player_name(1), PSM_ACT_C_P2_DEVICE, 1 };
         rows[n++] = { "PLAYER 1 PAD MODE", m1, PSM_ACT_C_P1_MODE, 1 };
         rows[n++] = { "PLAYER 2 PAD MODE", m2, PSM_ACT_C_P2_MODE, 1 };
-        rows[n++] = { "REMAP P1 KEYS...", NULL, PSM_ACT_C_REMAP_KB, 1 };
-        rows[n++] = { "RESET P1 KEYS",    NULL, PSM_ACT_C_RESET_KB, 1 };
-        rows[n++] = { "REMAP P1 PAD BUTTONS...", NULL, PSM_ACT_C_REMAP_PAD, 1 };
-        rows[n++] = { "RESET P1 PAD BINDINGS",   NULL, PSM_ACT_C_RESET_PAD, 1 };
+        rows[n++] = { "REMAP P1 KEYBOARD...", NULL, PSM_ACT_C_REMAP_KB, 1 };
+        rows[n++] = { "RESET P1 KEYBOARD", NULL, PSM_ACT_C_RESET_KB, 1 };
+        rows[n++] = { "REMAP P1 GAMEPAD...", NULL, PSM_ACT_C_REMAP_PAD, 1 };
+        rows[n++] = { "RESET P1 GAMEPAD", NULL, PSM_ACT_C_RESET_PAD, 1 };
         rows[n++] = { "BACK", NULL, PSM_ACT_BACK, 1 };
         psx_shortcut_menu_set_hint("ENTER/X CYCLE/SELECT   ESC/B BACK");
         break;
@@ -8768,7 +8771,7 @@ static void shortcut_build_rows(int page)
         };
         static char pvals[16][48];
         const ControllerMap& cm = controller_map_for(g_players[0]);
-        psx_shortcut_menu_set_title("REMAP PAD  P1");
+        psx_shortcut_menu_set_title("REMAP GAMEPAD  P1");
         for (int i = 0; i < 16; i++) {
             std::string v = controller_sources_name(cm[i].sources);
             std::snprintf(pvals[i], sizeof(pvals[i]), "%s", v.c_str());
@@ -8785,7 +8788,7 @@ static void shortcut_build_rows(int page)
     case PSM_PAGE_KEYS: {
         int bc = psx_keybinds_button_count();
         static char vals[PSM_MAX_ROWS][24];
-        psx_shortcut_menu_set_title("REMAP KEYS  P1");
+        psx_shortcut_menu_set_title("REMAP KEYBOARD  P1");
         for (int i = 0; i < bc && n < PSM_MAX_ROWS - 1; i++) {
             SDL_Scancode sc = psx_keybinds_get_button(1, i);
             const char *kn = sc ? SDL_GetScancodeName(sc) : "-";
@@ -8817,7 +8820,7 @@ static void shortcut_begin_capture(int player, int button)
     shortcut_capture_player = player;
     shortcut_capture_button = button;
     char prompt[96];
-    std::snprintf(prompt, sizeof(prompt), "REBIND: %s", psx_keybinds_button_label(button));
+    std::snprintf(prompt, sizeof(prompt), "PRESS A KEY FOR %s", psx_keybinds_button_label(button));
     psx_shortcut_menu_set_capturing(prompt);
 }
 
@@ -8830,7 +8833,7 @@ static void shortcut_begin_pad_capture(int idx)
     shortcut_capture_button = idx;
     char prompt[96];
     const char *nm = (idx >= 0 && idx < 16) ? controller_map[idx].ini_name : "?";
-    std::snprintf(prompt, sizeof(prompt), "PRESS A PAD BUTTON FOR %s", nm);
+    std::snprintf(prompt, sizeof(prompt), "PRESS A GAMEPAD BUTTON FOR %s", nm);
     psx_shortcut_menu_set_capturing(prompt);
 }
 
@@ -8912,6 +8915,7 @@ static void shortcut_apply_pad_mode(int p, int mode)
 }
 
 static void shortcut_menu_close(void);
+static void shortcut_menu_back(void);
 
 static void shortcut_menu_activate(void)
 {
@@ -8932,8 +8936,7 @@ static void shortcut_menu_activate(void)
     case PSM_ACT_PAGE_VIDEO:      psx_shortcut_menu_set_page(PSM_PAGE_VIDEO);      shortcut_build_rows(PSM_PAGE_VIDEO); break;
     case PSM_ACT_PAGE_CONTROLLER: psx_shortcut_menu_set_page(PSM_PAGE_CONTROLLER); shortcut_build_rows(PSM_PAGE_CONTROLLER); break;
     case PSM_ACT_BACK:
-        if (psx_shortcut_menu_page() == PSM_PAGE_MEMCARDS) { psx_shortcut_menu_set_page(PSM_PAGE_GAME); shortcut_build_rows(PSM_PAGE_GAME); }
-        else { psx_shortcut_menu_set_page(PSM_PAGE_ROOT); shortcut_build_rows(PSM_PAGE_ROOT); }
+        shortcut_menu_back();
         break;
 
     case PSM_ACT_QUICK_SAVE:
@@ -9132,6 +9135,19 @@ static void shortcut_menu_toggle(SDL_Keycode opened_by_key)
     psx_shortcut_menu_set_open(1);
 }
 
+/* Escape / B / the BACK row always navigates one level up (never activates the
+ * selected row, which on the remap pages would start a rebind). */
+static void shortcut_menu_back(void)
+{
+    int page = psx_shortcut_menu_page();
+    int target = PSM_PAGE_ROOT;
+    if (page == PSM_PAGE_KEYS || page == PSM_PAGE_PADKEYS) target = PSM_PAGE_CONTROLLER;
+    else if (page == PSM_PAGE_MEMCARDS) target = PSM_PAGE_GAME;
+    if (page == PSM_PAGE_ROOT) { shortcut_menu_close(); return; }
+    psx_shortcut_menu_set_page(target);
+    shortcut_build_rows(target);
+}
+
 static void shortcut_menu_handle_key(SDL_Keycode key, SDL_Scancode scancode,
                                      int mod, int repeat)
 {
@@ -9145,10 +9161,10 @@ static void shortcut_menu_handle_key(SDL_Keycode key, SDL_Scancode scancode,
     }
     if (shortcut_menu_open_key && key == shortcut_menu_open_key)
         return;
-    if (host_keymap_match_event(HOST_KEYMAP_SHORTCUT_MENU, (int)key, (int)scancode, mod) ||
-        key == SDLK_ESCAPE || key == SDLK_BACKSPACE) {
-        if (psx_shortcut_menu_page() == PSM_PAGE_ROOT) shortcut_menu_close();
-        else shortcut_menu_activate();   /* BACK row */
+    if (key == SDLK_ESCAPE || key == SDLK_BACKSPACE) {
+        shortcut_menu_back();
+    } else if (host_keymap_match_event(HOST_KEYMAP_SHORTCUT_MENU, (int)key, (int)scancode, mod)) {
+        shortcut_menu_close();
     } else if (key == SDLK_UP || key == SDLK_LEFT) {
         psx_shortcut_menu_move(-1);
     } else if (key == SDLK_DOWN || key == SDLK_RIGHT) {
@@ -9172,12 +9188,10 @@ static void shortcut_menu_poll_nav(uint32_t now_ms)
         if (SDL_GameControllerGetButton(h, SDL_CONTROLLER_BUTTON_A)) confirm = 1;
         if (SDL_GameControllerGetButton(h, SDL_CONTROLLER_BUTTON_B)) cancel = 1;
     }
-    (void)prev_cancel;
     if (confirm && !prev_confirm) shortcut_menu_activate();
-    if (cancel) {
-        /* handled on the press edge below */
-    }
+    if (cancel && !prev_cancel) shortcut_menu_back();
     prev_confirm = confirm;
+    prev_cancel = cancel;
 
     if (!shortcut_menu_open)
         return;
@@ -18234,11 +18248,9 @@ int main(int argc, char** argv) {
     int  player_deadzone[PSX_MAX_PLAYERS];
     int  ctrl_locked_mode[PSX_MAX_PLAYERS];
     for (int i = 0; i < PSX_MAX_PLAYERS; ++i) {
-#if defined(PSX_DEBUG_TOOLS)
+        /* P1 prefers a connected controller; when none is present the input
+         * paths below fall back to the keyboard automatically. */
         player_device[i] = (i == 0) ? "auto" : "none";
-#else
-        player_device[i] = (i == 0) ? "keyboard" : "none";
-#endif
         player_mode[i] = PSXRecompV4::PAD_MODE_ANALOG;
         player_deadzone[i] = kDefaultDeadzoneRaw;
         ctrl_locked_mode[i] = PSXRecompV4::PAD_MODE_ANALOG;
@@ -21383,6 +21395,17 @@ session_reboot:
         }
     }
     load_input_config(argv[0]);
+    /* Optional user gamepad DB for pads outside SDL's built-in map. SDL3 ships
+     * mappings for Xbox (One/Series), PS4/PS5 DualShock/DualSense, Switch Pro /
+     * Joy-Con, Wii U Pro, Steam Controller/Deck and more; a gamecontrollerdb.txt
+     * next to the exe extends that for anything else. */
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec2;
+        fs::path db = exe_dir_from_argv(argv[0]) / "gamecontrollerdb.txt";
+        if (fs::exists(db, ec2))
+            (void)SDL_AddGamepadMappingsFromFile(db.string().c_str());
+    }
     /* The launcher / settings.toml / game.toml deadzone (when set) is the
      * user-facing authority; apply it over the input.ini value here, after
      * load_input_config has read input.ini. */

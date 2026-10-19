@@ -116,21 +116,32 @@ static void draw_text(uint32_t *dst, int x, int y, const char *s,
     }
 }
 
-static int choose_row_h(void)
+/* Lay the rows out to always fit the panel: the row height shrinks as the
+ * page grows (so long pages like VIDEO never lose their bottom rows), and is
+ * capped at 40 for short pages. */
+#define PSM_AREA_TOP 84
+#define PSM_AREA_BOTTOM 428
+
+static void choose_layout(int *out_row_h, int *out_gap)
 {
-    if (s_row_count <= 0) return 40;
-    if (s_row_count > 14) return 19;
-    if (s_row_count > 8)  return 30;
-    return 40;
+    int n = s_row_count > 0 ? s_row_count : 1;
+    int avail = PSM_AREA_BOTTOM - PSM_AREA_TOP;
+    int gap = (n > 10) ? 2 : (n > 6 ? 4 : 6);
+    int h = (avail - (n - 1) * gap) / n;
+    if (h > 40) h = 40;
+    if (h < 12) h = 12;   /* pathological page: drop the gap instead */
+    *out_row_h = h;
+    *out_gap = gap;
 }
 
 static void rasterize_panel(void)
 {
-    int i, row_h = choose_row_h();
-    int gap = (s_row_count > 14) ? 2 : (s_row_count > 8 ? 4 : 5);
-    int block = s_row_count * (row_h + gap) - gap;
-    int y0 = 84 + (336 - block) / 2;
-    if (y0 < 78) y0 = 78;
+    int i, row_h, gap;
+    int block, y0;
+    choose_layout(&row_h, &gap);
+    block = s_row_count * (row_h + gap) - gap;
+    y0 = PSM_AREA_TOP + (PSM_AREA_BOTTOM - PSM_AREA_TOP - block) / 2;
+    if (y0 < 76) y0 = 76;
 
     for (i = 0; i < PSM_W * PSM_H; i++)
         s_panel[i] = 0xE00B0D14u;

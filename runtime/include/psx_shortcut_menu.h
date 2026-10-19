@@ -26,7 +26,7 @@ enum {
     PSM_PAGE_PADKEYS
 };
 
-#define PSM_MAX_ROWS 16
+#define PSM_MAX_ROWS 24
 
 /* Actions. PSM_ACT_NONE marks a non-selectable info row. */
 enum {
