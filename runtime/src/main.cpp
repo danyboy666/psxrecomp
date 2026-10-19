@@ -8478,38 +8478,506 @@ static void savestate_menu_host_pause_loop(void) {
 }
 
 /* ---- In-game shortcut menu (F1) -------------------------------------------
- * Quick actions + a virtual memory-card manager. Opens over the game, pauses
- * the guest (same host-pause path as the save-state browser), and is drawn
- * through the full-screen host-overlay slot (see psx_shortcut_menu.c). */
+ * Category menu: GAME / VIDEO / CONTROLLER, each a page of rows. The module
+ * (psx_shortcut_menu.c) only renders; every action and page lives here so the
+ * runtime APIs (video, controller, keybinds, disc, memcard) are in one place. */
 static int   shortcut_menu_open = 0;
 static int   shortcut_menu_ignore_toggle_release = 0;
 static SDL_Keycode shortcut_menu_open_key = 0;
 
-extern "C" int cdrom_disc_roster_count(void);
-extern "C" int cdrom_disc_selected(void);
-extern "C" int cdrom_disc_select(int index_1based);
+/* Key-remap capture: which player/button is waiting for the next key. */
+static int   shortcut_capture = 0;        /* 0 none, 1 keyboard */
+static int   shortcut_capture_player = 0; /* 0-based */
+static int   shortcut_capture_button = 0;
+static int   shortcut_keys_player = 0;    /* remap target player (0-based) */
+
+extern "C" int  cdrom_disc_roster_count(void);
+extern "C" int  cdrom_disc_selected(void);
+extern "C" int  cdrom_disc_select(int index_1based);
+extern "C" int  psx_debug_display_aspect(int num, int den, int adaptive);
+
+/* Live state used by the VIDEO page. */
+extern "C" void psx_video_get_scanlines_strength(float *s);
+
+static const char *onoff(int v) { return v ? "ON" : "OFF"; }
+
+/* ---- video value helpers ---- */
+struct ShortcutVideo {
+    int fullscreen, aspect_w, aspect_h, internal_res, dynres;
+    int texfilter, post_aa, fmv_filter, fmv_chroma, scanlines;
+    int dithering, bloom_x10, lod_mipmap, aniso, accurate;
+    int restart_after;   /* set when a restart-only row changed */
+};
+
+static void shortcut_video_read(ShortcutVideo *s)
+{
+    PsxHostVideoSettings v;
+    std::memset(s, 0, sizeof(*s));
+    psx_video_current(&v);
+    s->fullscreen   = v.fullscreen;
+    s->internal_res = v.internal_resolution;
+    s->dynres       = v.dynamic_resolution;
+    s->texfilter    = v.texture_filter;
+    s->fmv_filter   = v.fmv_filter;
+    s->scanlines    = v.scanlines;
+    s->aspect_w     = g_video_aspect_num;
+    s->aspect_h     = g_video_aspect_den;
+    s->post_aa      = g_video_post_aa;
+    s->fmv_chroma   = g_video_fmv_chroma;
+    s->dithering    = g_video_dithering;
+    s->bloom_x10    = (int)(g_video_bloom * 10.0f + 0.5f);
+    s->lod_mipmap   = g_video_texture_lod;
+    s->aniso        = g_video_aniso;
+    s->accurate     = g_video_accurate_blending;
+}
+
+static unsigned shortcut_video_apply_p4(void)
+{
+    PsxHostVideoSettings v;
+    psx_video_current(&v);
+    return psx_video_apply_live(&v);
+}
+
+/* ---- memory-card helpers (see below the pause loop) ---- */
+static void shortcut_mc_format(int slot);
+static void shortcut_mc_import(int slot);
+static void shortcut_mc_export(int slot);
+
+/* ---- row builders ---- */
+static char s_p1_name[64], s_p2_name[64];
+static char s_keys_label[64];
+
+static const char *shortcut_player_name(int p)
+{
+    const PlayerInput &in = g_players[p];
+    if (in.handle) {
+        const char *n = SDL_GameControllerName(in.handle);
+        return n ? n : "Controller";
+    }
+    if (in.kind == 1) return "Keyboard";
+    return "None";
+}
+
+static const char *shortcut_ir_label(int v)
+{
+    if (v == PSX_IR_NATIVE || v == PSX_IR_UNSET) return "Native";
+    if (v == 720)  return "720p";
+    if (v == 1080) return "1080p";
+    if (v == 1440) return "1440p";
+    if (v == 2160) return "4K";
+    if (v == PSX_IR_DISPLAY) return "Display";
+    return "Custom";
+}
+
+static const char *shortcut_texfilter_label(int v)
+{
+    switch (v) {
+    case PSX_TEXTURE_FILTER_NEAREST:  return "Nearest";
+    case PSX_TEXTURE_FILTER_BILINEAR: return "Bilinear";
+    case PSX_TEXTURE_FILTER_XBR:      return "xBR";
+    default:                          return "Mod";
+    }
+}
+
+static const char *shortcut_fmv_label(int v)
+{
+    switch (v) {
+    case PSXRecompV4::VIDEO_FMV_FILTER_NEAREST:  return "Nearest";
+    case PSXRecompV4::VIDEO_FMV_FILTER_BILINEAR: return "Bilinear";
+    case PSXRecompV4::VIDEO_FMV_FILTER_SHARP:    return "Sharp";
+    case PSXRecompV4::VIDEO_FMV_FILTER_BICUBIC:  return "Bicubic";
+    default:                                      return "Bilinear";
+    }
+}
+
+static void shortcut_build_rows(int page)
+{
+    PsmRow rows[PSM_MAX_ROWS];
+    int n = 0;
+    ShortcutVideo v;
+
+    switch (page) {
+    case PSM_PAGE_ROOT:
+        psx_shortcut_menu_set_title("DW7 SHORTCUT MENU");
+        rows[n++] = { "GAME  (saves, cards, disc)", NULL, PSM_ACT_PAGE_GAME, 1 };
+        rows[n++] = { "VIDEO  (image quality)",     NULL, PSM_ACT_PAGE_VIDEO, 1 };
+        rows[n++] = { "CONTROLLER  (devices, keys)",NULL, PSM_ACT_PAGE_CONTROLLER, 1 };
+        rows[n++] = { "QUIT TO DESKTOP",            NULL, PSM_ACT_QUIT, 1 };
+        psx_shortcut_menu_set_hint("UP/DOWN MOVE   ENTER/X SELECT   ESC/B BACK   F1 CLOSE");
+        break;
+
+    case PSM_PAGE_GAME:
+        psx_shortcut_menu_set_title("GAME");
+        rows[n++] = { "QUICK SAVE (SLOT 1)",  NULL, PSM_ACT_QUICK_SAVE, 1 };
+        rows[n++] = { "QUICK LOAD (SLOT 1)",  NULL, PSM_ACT_QUICK_LOAD, 1 };
+        rows[n++] = { "SAVE STATES...",       NULL, PSM_ACT_SAVE_MENU, 1 };
+        rows[n++] = { "MEMORY CARDS...",      NULL, PSM_ACT_MEMCARDS, 1 };
+        {
+            static char discval[32];
+            int dc = cdrom_disc_roster_count();
+            if (dc > 1) std::snprintf(discval, sizeof(discval), "DISC %d/%d", cdrom_disc_selected(), dc);
+            else        std::snprintf(discval, sizeof(discval), "SINGLE DISC");
+            rows[n++] = { "CHANGE DISC", discval, PSM_ACT_DISC, dc > 1 };
+        }
+        rows[n++] = { "BACK", NULL, PSM_ACT_BACK, 1 };
+        psx_shortcut_menu_set_hint("ENTER/X SELECT   ESC/B BACK");
+        break;
+
+    case PSM_PAGE_MEMCARDS: {
+        const char *p0 = NULL, *p1 = NULL;
+        (void)memcard_debug_info(0, &p0, NULL, NULL, NULL);
+        (void)memcard_debug_info(1, &p1, NULL, NULL, NULL);
+        psx_shortcut_menu_set_title("MEMORY CARDS");
+        rows[n++] = { "CARD 1 (SLOT 1)", p0 ? p0 : "", PSM_ACT_NONE, 0 };
+        rows[n++] = { "CARD 2 (SLOT 2)", p1 ? p1 : "", PSM_ACT_NONE, 0 };
+        rows[n++] = { "FORMAT CARD 1", NULL, PSM_ACT_MC_FORMAT1, 1 };
+        rows[n++] = { "FORMAT CARD 2", NULL, PSM_ACT_MC_FORMAT2, 1 };
+        rows[n++] = { "IMPORT CARD 1 (.MCD)...", NULL, PSM_ACT_MC_IMPORT1, 1 };
+        rows[n++] = { "EXPORT CARD 1 (.MCD)...", NULL, PSM_ACT_MC_EXPORT1, 1 };
+        rows[n++] = { "IMPORT CARD 2 (.MCD)...", NULL, PSM_ACT_MC_IMPORT2, 1 };
+        rows[n++] = { "EXPORT CARD 2 (.MCD)...", NULL, PSM_ACT_MC_EXPORT2, 1 };
+        rows[n++] = { "BACK", NULL, PSM_ACT_BACK, 1 };
+        psx_shortcut_menu_set_hint("ENTER/X SELECT   ESC/B BACK");
+        break;
+    }
+
+    case PSM_PAGE_VIDEO: {
+        static char vA[32], vB[32], vC[64], vD[32];
+        shortcut_video_read(&v);
+        psx_shortcut_menu_set_title("VIDEO");
+        std::snprintf(vA, sizeof(vA), "%d:%d", v.aspect_w, v.aspect_h);
+        std::snprintf(vB, sizeof(vB), "%s", shortcut_ir_label(v.internal_res));
+        std::snprintf(vC, sizeof(vC), "%s", shortcut_texfilter_label(v.texfilter));
+        std::snprintf(vD, sizeof(vD), "%s", shortcut_fmv_label(v.fmv_filter));
+        rows[n++] = { "DISPLAY RATIO", (v.aspect_w == 4 && v.aspect_h == 3) ? "4:3 ORIGINAL" : "16:9 WIDESCREEN", PSM_ACT_V_ASPECT, 1 };
+        rows[n++] = { "UPSCALING  (restart)", vB, PSM_ACT_V_INTERNAL, 1 };
+        rows[n++] = { "DYNAMIC RESOLUTION", onoff(v.dynres), PSM_ACT_V_DYNRES, 1 };
+        rows[n++] = { "FULLSCREEN",
+                      v.fullscreen == 0 ? "WINDOWED" : (v.fullscreen == 1 ? "BORDERLESS" : "EXCLUSIVE"),
+                      PSM_ACT_V_FULLSCREEN, 1 };
+        rows[n++] = { "SMOOTHING (TEXTURES)", vC, PSM_ACT_V_TEXFILTER, 1 };
+        rows[n++] = { "ANTI-ALIASING",
+                      v.post_aa == 0 ? "OFF" : (v.post_aa == 1 ? "FXAA" : "FXAA HQ"),
+                      PSM_ACT_V_AA, 1 };
+        rows[n++] = { "FMV FILTER", vD, PSM_ACT_V_FMVFILTER, 1 };
+        rows[n++] = { "FMV CHROMA SMOOTH", onoff(v.fmv_chroma), PSM_ACT_V_FMVCHROMA, 1 };
+        rows[n++] = { "SCANLINES", onoff(v.scanlines), PSM_ACT_V_SCANLINES, 1 };
+        rows[n++] = { "DITHERING",
+                      v.dithering == 0 ? "OFF" : (v.dithering == 1 ? "ON" : "FINE"),
+                      PSM_ACT_V_DITHER, 1 };
+        rows[n++] = { "BLOOM",
+                      v.bloom_x10 == 0 ? "OFF" : (v.bloom_x10 <= 8 ? "LOW" : "HIGH"),
+                      PSM_ACT_V_BLOOM, 1 };
+        rows[n++] = { "MIPMAPS + ANISO", v.lod_mipmap ? "ON" : "OFF", PSM_ACT_V_LOD, 1 };
+        rows[n++] = { "ANISOTROPIC", (v.aniso >= 16 ? "16x" : v.aniso >= 8 ? "8x" : v.aniso >= 4 ? "4x" : "1x"), PSM_ACT_V_ANISO, 1 };
+        rows[n++] = { "ACCURATE BLENDING", onoff(v.accurate), PSM_ACT_V_ACCURATE, 1 };
+        rows[n++] = { "BACK", NULL, PSM_ACT_BACK, 1 };
+        psx_shortcut_menu_set_hint("ENTER/X TOGGLE   ESC/B BACK");
+        break;
+    }
+
+    case PSM_PAGE_CONTROLLER: {
+        const char *m1 = (g_players[0].mode == PSXRecompV4::PAD_MODE_ANALOG) ? "ANALOG" : "DIGITAL";
+        const char *m2 = (g_players[1].mode == PSXRecompV4::PAD_MODE_ANALOG) ? "ANALOG" : "DIGITAL";
+        psx_shortcut_menu_set_title("CONTROLLER");
+        rows[n++] = { "PLAYER 1 DEVICE", shortcut_player_name(0), PSM_ACT_C_P1_DEVICE, 1 };
+        rows[n++] = { "PLAYER 2 DEVICE", shortcut_player_name(1), PSM_ACT_C_P2_DEVICE, 1 };
+        rows[n++] = { "PLAYER 1 PAD MODE", m1, PSM_ACT_C_P1_MODE, 1 };
+        rows[n++] = { "PLAYER 2 PAD MODE", m2, PSM_ACT_C_P2_MODE, 1 };
+        rows[n++] = { "REMAP P1 KEYS...", NULL, PSM_ACT_C_REMAP_KB, 1 };
+        rows[n++] = { "RESET P1 KEYS",    NULL, PSM_ACT_C_RESET_KB, 1 };
+        rows[n++] = { "BACK", NULL, PSM_ACT_BACK, 1 };
+        psx_shortcut_menu_set_hint("ENTER/X CYCLE/SELECT   ESC/B BACK");
+        break;
+    }
+
+    case PSM_PAGE_KEYS: {
+        int bc = psx_keybinds_button_count();
+        static char vals[PSM_MAX_ROWS][24];
+        psx_shortcut_menu_set_title("REMAP KEYS  P1");
+        for (int i = 0; i < bc && n < PSM_MAX_ROWS - 1; i++) {
+            SDL_Scancode sc = psx_keybinds_get_button(1, i);
+            const char *kn = sc ? SDL_GetScancodeName(sc) : "-";
+            std::snprintf(vals[i], sizeof(vals[i]), "%s", kn ? kn : "-");
+            rows[n].label = psx_keybinds_button_label(i);
+            rows[n].value = vals[i];
+            rows[n].action = 256 + i;   /* button index offset */
+            rows[n].enabled = 1;
+            n++;
+        }
+        rows[n++] = { "RESET TO DEFAULT", NULL, PSM_ACT_C_RESET_KB, 1 };
+        rows[n++] = { "BACK", NULL, PSM_ACT_BACK, 1 };
+        psx_shortcut_menu_set_hint("ENTER/X REBIND   ESC/B BACK");
+        break;
+    }
+
+    default:
+        psx_shortcut_menu_set_title("MENU");
+        rows[n++] = { "BACK", NULL, PSM_ACT_BACK, 1 };
+        break;
+    }
+    psx_shortcut_menu_set_rows(rows, n);
+}
+
+/* ---- key capture ---- */
+static void shortcut_begin_capture(int player, int button)
+{
+    shortcut_capture = 1;
+    shortcut_capture_player = player;
+    shortcut_capture_button = button;
+    char prompt[96];
+    std::snprintf(prompt, sizeof(prompt), "REBIND: %s", psx_keybinds_button_label(button));
+    psx_shortcut_menu_set_capturing(prompt);
+}
+
+static void shortcut_cancel_capture(void)
+{
+    shortcut_capture = 0;
+    psx_shortcut_menu_set_capturing(NULL);
+}
+
+static void shortcut_capture_key(SDL_Scancode sc)
+{
+    psx_keybinds_set_button(shortcut_capture_player + 1, shortcut_capture_button, sc);
+    psx_keybinds_save();
+    shortcut_cancel_capture();
+    shortcut_build_rows(PSM_PAGE_KEYS);
+}
+
+/* ---- video apply ---- */
+static void shortcut_video_apply_p4_set(int which, int value)
+{
+    PsxHostVideoSettings v;
+    psx_video_current(&v);
+    switch (which) {
+    case 0: v.fullscreen = value; break;
+    case 1: v.internal_resolution = value; break;
+    case 2: v.dynamic_resolution = value; break;
+    case 3: v.texture_filter = value; break;
+    case 4: v.fmv_filter = value; break;
+    case 5: v.scanlines = value; break;
+    }
+    psx_video_apply_live(&v);
+}
+
+static void shortcut_cycle_device(int p)
+{
+    PlayerInput &in = g_players[p];
+    int next = (in.kind == 1) ? 2 : (in.kind == 2 ? 0 : 1);
+    close_player(in);
+    if (next == 1) {
+        in.kind = 1; in.handle = nullptr; in.instance = -1;
+        host_osd_push("Pad: Keyboard", 1200);
+    } else if (next == 2) {
+        in.kind = 2; in.guid[0] = '\0';
+        open_player(in, p);
+        if (!in.handle) { in.kind = 0; host_osd_push("No controller connected", 1400); }
+        else host_osd_push("Pad: Controller", 1200);
+    } else {
+        in.kind = 0;
+        host_osd_push("Pad: disabled", 1200);
+    }
+    sio_set_pad_connected(p, in.kind != 0);
+}
+
+static void shortcut_apply_pad_mode(int p, int mode)
+{
+    g_players[p].mode = mode;
+    sio_request_pad_type(p, mode == PSXRecompV4::PAD_MODE_ANALOG
+                            ? SIO_PAD_DUALSHOCK : SIO_PAD_DIGITAL);
+    host_osd_push(mode == PSXRecompV4::PAD_MODE_ANALOG
+                      ? "Pad mode: Analog (DualShock)"
+                      : "Pad mode: Digital", 1400);
+}
+
+static void shortcut_menu_close(void);
+
+static void shortcut_menu_activate(void)
+{
+    int act = psx_shortcut_menu_action();
+
+    /* Remap rows use 256+button. */
+    if (act >= 256) {
+        shortcut_begin_capture(0, act - 256);
+        return;
+    }
+
+    switch (act) {
+    case PSM_ACT_PAGE_GAME:       psx_shortcut_menu_set_page(PSM_PAGE_GAME);       shortcut_build_rows(PSM_PAGE_GAME); break;
+    case PSM_ACT_PAGE_VIDEO:      psx_shortcut_menu_set_page(PSM_PAGE_VIDEO);      shortcut_build_rows(PSM_PAGE_VIDEO); break;
+    case PSM_ACT_PAGE_CONTROLLER: psx_shortcut_menu_set_page(PSM_PAGE_CONTROLLER); shortcut_build_rows(PSM_PAGE_CONTROLLER); break;
+    case PSM_ACT_BACK:
+        if (psx_shortcut_menu_page() == PSM_PAGE_MEMCARDS) { psx_shortcut_menu_set_page(PSM_PAGE_GAME); shortcut_build_rows(PSM_PAGE_GAME); }
+        else { psx_shortcut_menu_set_page(PSM_PAGE_ROOT); shortcut_build_rows(PSM_PAGE_ROOT); }
+        break;
+
+    case PSM_ACT_QUICK_SAVE:
+        host_osd_push(savestate_request_save(0) ? "Saving to slot 1" : "Save unavailable", 1400);
+        break;
+    case PSM_ACT_QUICK_LOAD:
+        host_osd_push(savestate_request_load(0) ? "Loading slot 1" : "No save in slot 1", 1400);
+        break;
+    case PSM_ACT_SAVE_MENU:
+        shortcut_menu_close();
+        savestate_menu_toggle(0);
+        break;
+    case PSM_ACT_MEMCARDS:
+        psx_shortcut_menu_set_page(PSM_PAGE_MEMCARDS);
+        shortcut_build_rows(PSM_PAGE_MEMCARDS);
+        break;
+    case PSM_ACT_DISC: {
+        int dc = cdrom_disc_roster_count();
+        if (dc > 1) {
+            int cur = cdrom_disc_selected();
+            int next = (cur >= dc) ? 1 : cur + 1;
+            int rc = cdrom_disc_select(next);
+            host_osd_push(rc == 0 ? "Disc changed" : "Disc change unavailable", 1500);
+            shortcut_build_rows(PSM_PAGE_GAME);
+        }
+        break;
+    }
+    case PSM_ACT_QUIT:
+        shortcut_menu_close();
+        psx_crash_trace_set_exit_origin("menu_quit");
+        shutdown_runtime();
+        std::exit(0);
+        break;
+
+    case PSM_ACT_MC_FORMAT1: shortcut_mc_format(0); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
+    case PSM_ACT_MC_FORMAT2: shortcut_mc_format(1); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
+    case PSM_ACT_MC_IMPORT1: shortcut_mc_import(0); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
+    case PSM_ACT_MC_EXPORT1: shortcut_mc_export(0); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
+    case PSM_ACT_MC_IMPORT2: shortcut_mc_import(1); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
+    case PSM_ACT_MC_EXPORT2: shortcut_mc_export(1); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
+
+    case PSM_ACT_V_ASPECT:
+        if (g_video_aspect_num == 4 && g_video_aspect_den == 3) {
+            g_video_aspect_num = 16; g_video_aspect_den = 9;
+            psx_debug_display_aspect(16, 9, 0);
+        } else {
+            g_video_aspect_num = 4; g_video_aspect_den = 3;
+            psx_debug_display_aspect(4, 3, 0);
+        }
+        shortcut_build_rows(PSM_PAGE_VIDEO);
+        break;
+    case PSM_ACT_V_INTERNAL: {
+        PsxHostVideoSettings v; psx_video_current(&v);
+        int seq[] = { PSX_IR_NATIVE, 720, 1080, 1440, 2160 };
+        int i, n = 5;
+        for (i = 0; i < n; i++) if (seq[i] == v.internal_resolution) break;
+        int next = seq[(i + 1) % n];
+        shortcut_video_apply_p4_set(1, next);
+        host_osd_push("Upscaling set - restart to apply", 1800);
+        shortcut_build_rows(PSM_PAGE_VIDEO);
+        break;
+    }
+    case PSM_ACT_V_DYNRES: {
+        PsxHostVideoSettings v; psx_video_current(&v);
+        shortcut_video_apply_p4_set(2, !v.dynamic_resolution);
+        shortcut_build_rows(PSM_PAGE_VIDEO);
+        break;
+    }
+    case PSM_ACT_V_FULLSCREEN: {
+        PsxHostVideoSettings v; psx_video_current(&v);
+        shortcut_video_apply_p4_set(0, (v.fullscreen + 1) % 3);
+        shortcut_build_rows(PSM_PAGE_VIDEO);
+        break;
+    }
+    case PSM_ACT_V_TEXFILTER: {
+        PsxHostVideoSettings v; psx_video_current(&v);
+        int cur = v.texture_filter;
+        int next = (cur == PSX_TEXTURE_FILTER_NEAREST) ? PSX_TEXTURE_FILTER_BILINEAR
+                 : (cur == PSX_TEXTURE_FILTER_BILINEAR) ? PSX_TEXTURE_FILTER_XBR
+                 : PSX_TEXTURE_FILTER_NEAREST;
+        shortcut_video_apply_p4_set(3, next);
+        shortcut_build_rows(PSM_PAGE_VIDEO);
+        break;
+    }
+    case PSM_ACT_V_AA:
+        g_video_post_aa = (g_video_post_aa + 1) % 3;
+        gl_renderer_set_post_aa(g_video_post_aa);
+        shortcut_build_rows(PSM_PAGE_VIDEO);
+        break;
+    case PSM_ACT_V_FMVFILTER: {
+        PsxHostVideoSettings v; psx_video_current(&v);
+        shortcut_video_apply_p4_set(4, (v.fmv_filter + 1) % 4);
+        shortcut_build_rows(PSM_PAGE_VIDEO);
+        break;
+    }
+    case PSM_ACT_V_FMVCHROMA:
+        g_video_fmv_chroma = !g_video_fmv_chroma;
+        gl_renderer_set_fmv_chroma_smoothing(g_video_fmv_chroma);
+        shortcut_build_rows(PSM_PAGE_VIDEO);
+        break;
+    case PSM_ACT_V_SCANLINES:
+        psx_video_set_scanlines(g_video_scanlines ? 0 : 1, g_video_scanline_strength);
+        shortcut_build_rows(PSM_PAGE_VIDEO);
+        break;
+    case PSM_ACT_V_DITHER:
+        g_video_dithering = (g_video_dithering + 1) % 3;
+        gl_renderer_set_dithering(g_video_dithering);
+        shortcut_build_rows(PSM_PAGE_VIDEO);
+        break;
+    case PSM_ACT_V_BLOOM:
+        g_video_bloom = (g_video_bloom <= 0.0f) ? 0.5f : (g_video_bloom <= 0.6f ? 1.0f : 0.0f);
+        gl_renderer_set_bloom(g_video_bloom);
+        shortcut_build_rows(PSM_PAGE_VIDEO);
+        break;
+    case PSM_ACT_V_LOD:
+        g_video_texture_lod = g_video_texture_lod ? 0 : 1;
+        gl_renderer_set_texture_lod(g_video_texture_lod, g_video_aniso);
+        shortcut_build_rows(PSM_PAGE_VIDEO);
+        break;
+    case PSM_ACT_V_ANISO: {
+        int a = g_video_aniso;
+        int next = (a < 4) ? 4 : (a < 8) ? 8 : (a < 16) ? 16 : 1;
+        g_video_aniso = next;
+        gl_renderer_set_texture_lod(g_video_texture_lod, g_video_aniso);
+        shortcut_build_rows(PSM_PAGE_VIDEO);
+        break;
+    }
+    case PSM_ACT_V_ACCURATE:
+        g_video_accurate_blending = !g_video_accurate_blending;
+        gl_renderer_set_accurate_blending(g_video_accurate_blending);
+        shortcut_build_rows(PSM_PAGE_VIDEO);
+        break;
+
+    case PSM_ACT_C_P1_DEVICE: shortcut_cycle_device(0); shortcut_build_rows(PSM_PAGE_CONTROLLER); break;
+    case PSM_ACT_C_P2_DEVICE: shortcut_cycle_device(1); shortcut_build_rows(PSM_PAGE_CONTROLLER); break;
+    case PSM_ACT_C_P1_MODE:
+        shortcut_apply_pad_mode(0, (g_players[0].mode == PSXRecompV4::PAD_MODE_ANALOG)
+                                       ? PSXRecompV4::PAD_MODE_DIGITAL : PSXRecompV4::PAD_MODE_ANALOG);
+        shortcut_build_rows(PSM_PAGE_CONTROLLER);
+        break;
+    case PSM_ACT_C_P2_MODE:
+        shortcut_apply_pad_mode(1, (g_players[1].mode == PSXRecompV4::PAD_MODE_ANALOG)
+                                       ? PSXRecompV4::PAD_MODE_DIGITAL : PSXRecompV4::PAD_MODE_ANALOG);
+        shortcut_build_rows(PSM_PAGE_CONTROLLER);
+        break;
+    case PSM_ACT_C_REMAP_KB:
+        shortcut_keys_player = 0;
+        psx_shortcut_menu_set_page(PSM_PAGE_KEYS);
+        shortcut_build_rows(PSM_PAGE_KEYS);
+        break;
+    case PSM_ACT_C_RESET_KB:
+        psx_keybinds_reset_player(1);
+        psx_keybinds_save();
+        host_osd_push("P1 keys reset", 1400);
+        if (psx_shortcut_menu_page() == PSM_PAGE_KEYS) shortcut_build_rows(PSM_PAGE_KEYS);
+        else shortcut_build_rows(PSM_PAGE_CONTROLLER);
+        break;
+
+    default:
+        break;
+    }
+}
 
 static void shortcut_menu_close(void)
 {
+    shortcut_cancel_capture();
     shortcut_menu_open = 0;
     psx_shortcut_menu_set_open(0);
     host_osd_push("Menu closed", 800);
-}
-
-static void shortcut_menu_sync(void)
-{
-    float st = 0.0f;
-    int scan = psx_video_get_scanlines(&st);
-    int fs = (g_fullscreen || s_window_fullscreen.mode) ? 1 : 0;
-    int dc = cdrom_disc_roster_count();
-    int dm = cdrom_disc_selected();
-    const char *p0 = NULL, *p1 = NULL;
-    psx_shortcut_menu_set_status(scan, g_manual_turbo_latched, fs,
-                                 dc > 0 ? dc : 1, dm > 0 ? dm : 1);
-    (void)memcard_debug_info(0, &p0, NULL, NULL, NULL);
-    (void)memcard_debug_info(1, &p1, NULL, NULL, NULL);
-    psx_shortcut_menu_set_memcard_paths(p0, p1);
-    psx_shortcut_menu_refresh();
 }
 
 static void shortcut_menu_toggle(SDL_Keycode opened_by_key)
@@ -8524,176 +8992,9 @@ static void shortcut_menu_toggle(SDL_Keycode opened_by_key)
     shortcut_menu_open = 1;
     shortcut_menu_ignore_toggle_release = 1;
     shortcut_menu_open_key = opened_by_key;
-    shortcut_menu_sync();
+    psx_shortcut_menu_set_page(PSM_PAGE_ROOT);
+    shortcut_build_rows(PSM_PAGE_ROOT);
     psx_shortcut_menu_set_open(1);
-}
-
-/* --- memory-card import/export (SDL file dialog) --- */
-struct ShortcutDialogPick { char path[1024]; int done; };
-static void SDLCALL shortcut_dialog_cb(void *user, const char *const *files,
-                                       int filter)
-{
-    ShortcutDialogPick *p = (ShortcutDialogPick *)user;
-    (void)filter;
-    if (files && files[0])
-        std::snprintf(p->path, sizeof(p->path), "%s", files[0]);
-    p->done = 1;
-}
-
-static int shortcut_pick_file(int save, const char *defname, char *out, size_t cap)
-{
-    ShortcutDialogPick pick;
-    SDL_DialogFileFilter filt[1];
-    Uint64 t0;
-    std::memset(&pick, 0, sizeof(pick));
-    filt[0].name = "Memory card (.mcd)";
-    filt[0].pattern = "mcd";
-    if (save)
-        SDL_ShowSaveFileDialog(shortcut_dialog_cb, &pick, sdl_window, filt, 1, defname);
-    else
-        SDL_ShowOpenFileDialog(shortcut_dialog_cb, &pick, sdl_window, filt, 1, NULL, false);
-    t0 = SDL_GetTicks();
-    while (!pick.done && SDL_GetTicks() - t0 < 120000) {
-        SDL_Event ev;
-        while (SDL_PollEvent(&ev)) { (void)psx_local_mouse_event(ev); }
-        SDL_Delay(10);
-    }
-    if (!pick.done || !pick.path[0]) return 0;
-    std::snprintf(out, cap, "%s", pick.path);
-    return 1;
-}
-
-static void shortcut_mc_import(int slot)
-{
-    char path[1024];
-    uint8_t *buf;
-    size_t n;
-    FILE *f;
-    if (!shortcut_pick_file(0, NULL, path, sizeof(path))) {
-        host_osd_push("Import cancelled", 1200);
-        return;
-    }
-    f = fopen(path, "rb");
-    if (!f) { host_osd_push("Open failed", 1500); return; }
-    buf = (uint8_t *)malloc(MEMCARD_SIZE);
-    if (!buf) { fclose(f); host_osd_push("Import failed", 1500); return; }
-    n = fread(buf, 1, MEMCARD_SIZE, f);
-    fclose(f);
-    if (n != MEMCARD_SIZE) { free(buf); host_osd_push("Not a 128 KB .mcd", 1800); return; }
-    if (memcard_import_raw(slot, buf) != 0)
-        host_osd_push("Import failed", 1500);
-    else
-        host_osd_push("Card imported", 1500);
-    free(buf);
-}
-
-static void shortcut_mc_export(int slot)
-{
-    uint8_t *buf = (uint8_t *)malloc(MEMCARD_SIZE);
-    char path[1024];
-    FILE *f;
-    if (!buf) return;
-    if (memcard_export_raw(slot, buf) != 0) {
-        free(buf);
-        host_osd_push("No card in slot", 1500);
-        return;
-    }
-    if (!shortcut_pick_file(1, "card.mcd", path, sizeof(path))) {
-        free(buf);
-        host_osd_push("Export cancelled", 1200);
-        return;
-    }
-    f = fopen(path, "wb");
-    if (!f) { free(buf); host_osd_push("Open failed", 1500); return; }
-    if (fwrite(buf, 1, MEMCARD_SIZE, f) == MEMCARD_SIZE) {
-        fclose(f);
-        host_osd_push("Card exported", 1500);
-    } else {
-        fclose(f);
-        host_osd_push("Export failed", 1500);
-    }
-    free(buf);
-}
-
-static void shortcut_mc_format(int slot)
-{
-    const char *path = NULL;
-    if (memcard_debug_info(slot, &path, NULL, NULL, NULL) != 0 || !path || !path[0]) {
-        host_osd_push("No card path", 1500);
-        return;
-    }
-    if (memcard_format_file(path) == 0) {
-        memcard_reload_bound();
-        host_osd_push("Card formatted", 1500);
-    } else {
-        host_osd_push("Format failed", 1500);
-    }
-}
-
-static void shortcut_menu_activate(void)
-{
-    switch (psx_shortcut_menu_action()) {
-    case PSM_ACT_QUICK_SAVE:
-        host_osd_push(savestate_request_save(0) ? "Saving to slot 1" : "Save unavailable", 1400);
-        break;
-    case PSM_ACT_QUICK_LOAD:
-        host_osd_push(savestate_request_load(0) ? "Loading slot 1" : "No save in slot 1", 1400);
-        break;
-    case PSM_ACT_SAVE_MENU:
-        shortcut_menu_close();
-        savestate_menu_toggle(0);
-        break;
-    case PSM_ACT_MEMCARDS:
-        psx_shortcut_menu_set_page(1);
-        break;
-    case PSM_ACT_DISC: {
-        int dc = cdrom_disc_roster_count();
-        if (dc > 1) {
-            int cur = cdrom_disc_selected();
-            int next = (cur >= dc) ? 1 : cur + 1;
-            int rc = cdrom_disc_select(next);
-            host_osd_push(rc == 0 ? "Disc changed" : "Disc change unavailable", 1500);
-        } else {
-            host_osd_push("Only one disc configured", 1500);
-        }
-        shortcut_menu_sync();
-        break;
-    }
-    case PSM_ACT_SCANLINES: {
-        float st = 0.0f;
-        int on = psx_video_get_scanlines(&st);
-        psx_video_set_scanlines(on ? 0 : 1, st > 0.0f ? st : 0.5f);
-        shortcut_menu_sync();
-        break;
-    }
-    case PSM_ACT_FASTFWD:
-        fast_forward_toggle_flip();
-        shortcut_menu_sync();
-        break;
-    case PSM_ACT_FULLSCREEN: {
-        const int target = s_window_fullscreen.mode ? 0 : (g_fullscreen ? g_fullscreen : 1);
-        psx_window_fullscreen_set(sdl_window, &s_window_fullscreen, target);
-        shortcut_menu_sync();
-        break;
-    }
-    case PSM_ACT_QUIT:
-        shortcut_menu_close();
-        psx_crash_trace_set_exit_origin("menu_quit");
-        shutdown_runtime();
-        std::exit(0);
-        break;
-    case PSM_ACT_MC_FORMAT1: shortcut_mc_format(0); shortcut_menu_sync(); break;
-    case PSM_ACT_MC_FORMAT2: shortcut_mc_format(1); shortcut_menu_sync(); break;
-    case PSM_ACT_MC_IMPORT1: shortcut_mc_import(0); shortcut_menu_sync(); break;
-    case PSM_ACT_MC_EXPORT1: shortcut_mc_export(0); shortcut_menu_sync(); break;
-    case PSM_ACT_MC_IMPORT2: shortcut_mc_import(1); shortcut_menu_sync(); break;
-    case PSM_ACT_MC_EXPORT2: shortcut_mc_export(1); shortcut_menu_sync(); break;
-    case PSM_ACT_MC_BACK:
-        psx_shortcut_menu_set_page(0);
-        break;
-    default:
-        break;
-    }
 }
 
 static void shortcut_menu_handle_key(SDL_Keycode key, SDL_Scancode scancode,
@@ -8702,15 +9003,17 @@ static void shortcut_menu_handle_key(SDL_Keycode key, SDL_Scancode scancode,
     (void)mod;
     if (repeat)
         return;
+    if (shortcut_capture) {
+        if (key == SDLK_ESCAPE) { shortcut_cancel_capture(); return; }
+        shortcut_capture_key(scancode);
+        return;
+    }
     if (shortcut_menu_open_key && key == shortcut_menu_open_key)
         return;
-    if (host_keymap_match_event(HOST_KEYMAP_SHORTCUT_MENU, (int)key,
-                                (int)scancode, mod) ||
+    if (host_keymap_match_event(HOST_KEYMAP_SHORTCUT_MENU, (int)key, (int)scancode, mod) ||
         key == SDLK_ESCAPE || key == SDLK_BACKSPACE) {
-        if (psx_shortcut_menu_page() == 1)
-            psx_shortcut_menu_set_page(0);
-        else
-            shortcut_menu_close();
+        if (psx_shortcut_menu_page() == PSM_PAGE_ROOT) shortcut_menu_close();
+        else shortcut_menu_activate();   /* BACK row */
     } else if (key == SDLK_UP || key == SDLK_LEFT) {
         psx_shortcut_menu_move(-1);
     } else if (key == SDLK_DOWN || key == SDLK_RIGHT) {
@@ -8722,32 +9025,24 @@ static void shortcut_menu_handle_key(SDL_Keycode key, SDL_Scancode scancode,
 
 static void shortcut_menu_poll_nav(uint32_t now_ms)
 {
-    static int prev_confirm, prev_cancel, prev_toggle;
+    static int prev_confirm, prev_cancel;
     static int held_dir, last_step_ms;
     int prev = 0, next = 0, confirm = 0, cancel = 0;
     SDL_GameController *h = g_players[0].handle;
     if (h) {
         const Sint16 ly = SDL_GameControllerGetAxis(h, SDL_CONTROLLER_AXIS_LEFTY);
         const int dz = 16000;
-        if (SDL_GameControllerGetButton(h, SDL_CONTROLLER_BUTTON_DPAD_UP) || ly < -dz)
-            prev = 1;
-        if (SDL_GameControllerGetButton(h, SDL_CONTROLLER_BUTTON_DPAD_DOWN) || ly > dz)
-            next = 1;
-        if (SDL_GameControllerGetButton(h, SDL_CONTROLLER_BUTTON_A))
-            confirm = 1;
-        if (SDL_GameControllerGetButton(h, SDL_CONTROLLER_BUTTON_B))
-            cancel = 1;
+        if (SDL_GameControllerGetButton(h, SDL_CONTROLLER_BUTTON_DPAD_UP) || ly < -dz) prev = 1;
+        if (SDL_GameControllerGetButton(h, SDL_CONTROLLER_BUTTON_DPAD_DOWN) || ly > dz) next = 1;
+        if (SDL_GameControllerGetButton(h, SDL_CONTROLLER_BUTTON_A)) confirm = 1;
+        if (SDL_GameControllerGetButton(h, SDL_CONTROLLER_BUTTON_B)) cancel = 1;
     }
-    (void)prev_toggle;
+    (void)prev_cancel;
     if (confirm && !prev_confirm) shortcut_menu_activate();
-    if (cancel && !prev_cancel) {
-        if (psx_shortcut_menu_page() == 1)
-            psx_shortcut_menu_set_page(0);
-        else
-            shortcut_menu_close();
+    if (cancel) {
+        /* handled on the press edge below */
     }
     prev_confirm = confirm;
-    prev_cancel = cancel;
 
     if (!shortcut_menu_open)
         return;
@@ -8769,6 +9064,11 @@ static void shortcut_menu_host_pause_loop(void)
     psx_local_mouse_reset();
     freeze_heartbeat_set_paused(1);
     while (shortcut_menu_open) {
+#ifndef PSX_NO_DEBUG_TOOLS
+        /* Guest frozen: keep the debug endpoint live so injected input and
+         * screenshots can drive the menu (matches the rewind/pause loops). */
+        debug_server_poll();
+#endif
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             (void)psx_local_mouse_event(ev);
@@ -8811,6 +9111,89 @@ static void shortcut_menu_host_pause_loop(void)
     }
     freeze_heartbeat_set_paused(0);
     savestate_input_guard_arm();
+}
+
+/* ---- memory cards (SDL file dialog + memcard API) ---- */
+struct ShortcutDialogPick { char path[1024]; int done; };
+static void SDLCALL shortcut_dialog_cb(void *user, const char *const *files, int filter)
+{
+    ShortcutDialogPick *p = (ShortcutDialogPick *)user;
+    (void)filter;
+    if (files && files[0])
+        std::snprintf(p->path, sizeof(p->path), "%s", files[0]);
+    p->done = 1;
+}
+
+static int shortcut_pick_file(int save, const char *defname, char *out, size_t cap)
+{
+    ShortcutDialogPick pick;
+    SDL_DialogFileFilter filt[1];
+    Uint64 t0;
+    std::memset(&pick, 0, sizeof(pick));
+    filt[0].name = "Memory card (.mcd)";
+    filt[0].pattern = "mcd";
+    if (save) SDL_ShowSaveFileDialog(shortcut_dialog_cb, &pick, sdl_window, filt, 1, defname);
+    else      SDL_ShowOpenFileDialog(shortcut_dialog_cb, &pick, sdl_window, filt, 1, NULL, false);
+    t0 = SDL_GetTicks();
+    while (!pick.done && SDL_GetTicks() - t0 < 120000) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) { (void)psx_local_mouse_event(ev); }
+        SDL_Delay(10);
+    }
+    if (!pick.done || !pick.path[0]) return 0;
+    std::snprintf(out, cap, "%s", pick.path);
+    return 1;
+}
+
+static void shortcut_mc_import(int slot)
+{
+    char path[1024];
+    uint8_t *buf;
+    size_t nread;
+    FILE *f;
+    if (!shortcut_pick_file(0, NULL, path, sizeof(path))) { host_osd_push("Import cancelled", 1200); return; }
+    f = fopen(path, "rb");
+    if (!f) { host_osd_push("Open failed", 1500); return; }
+    buf = (uint8_t *)malloc(MEMCARD_SIZE);
+    if (!buf) { fclose(f); host_osd_push("Import failed", 1500); return; }
+    nread = fread(buf, 1, MEMCARD_SIZE, f);
+    fclose(f);
+    if (nread != MEMCARD_SIZE) { free(buf); host_osd_push("Not a 128 KB .mcd", 1800); return; }
+    host_osd_push(memcard_import_raw(slot, buf) == 0 ? "Card imported" : "Import failed", 1500);
+    free(buf);
+}
+
+static void shortcut_mc_export(int slot)
+{
+    uint8_t *buf = (uint8_t *)malloc(MEMCARD_SIZE);
+    char path[1024];
+    FILE *f;
+    if (!buf) return;
+    if (memcard_export_raw(slot, buf) != 0) { free(buf); host_osd_push("No card in slot", 1500); return; }
+    if (!shortcut_pick_file(1, "card.mcd", path, sizeof(path))) { free(buf); host_osd_push("Export cancelled", 1200); return; }
+    f = fopen(path, "wb");
+    if (!f) { free(buf); host_osd_push("Open failed", 1500); return; }
+    {
+        int ok = (fwrite(buf, 1, MEMCARD_SIZE, f) == MEMCARD_SIZE);
+        fclose(f);
+        host_osd_push(ok ? "Card exported" : "Export failed", 1500);
+    }
+    free(buf);
+}
+
+static void shortcut_mc_format(int slot)
+{
+    const char *path = NULL;
+    if (memcard_debug_info(slot, &path, NULL, NULL, NULL) != 0 || !path || !path[0]) {
+        host_osd_push("No card path", 1500);
+        return;
+    }
+    if (memcard_format_file(path) == 0) {
+        memcard_reload_bound();
+        host_osd_push("Card formatted", 1500);
+    } else {
+        host_osd_push("Format failed", 1500);
+    }
 }
 
 /* Epilogue for netplay admit/pace AFTER all C++ RAII in the present body

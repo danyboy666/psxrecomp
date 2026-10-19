@@ -8,21 +8,38 @@ extern "C" {
 #endif
 
 /* In-game shortcut menu (host-drawn, full-screen, composited like the
- * save-state browser). The menu module owns the layout + selection; the host
- * (main.cpp) performs the actions and supplies live status for the rows. */
+ * save-state browser).
+ *
+ * The module is a generic list renderer: the host (main.cpp) owns the page
+ * graph and builds the rows for the current page (labels + values + action
+ * ids) so all the runtime APIs live in one place. The module tracks the
+ * selection within the current page and draws it. */
 
+/* Pages (host-defined ids; the module only stores one). */
+enum {
+    PSM_PAGE_ROOT = 0,
+    PSM_PAGE_GAME,
+    PSM_PAGE_MEMCARDS,
+    PSM_PAGE_VIDEO,
+    PSM_PAGE_CONTROLLER,
+    PSM_PAGE_KEYS
+};
+
+#define PSM_MAX_ROWS 16
+
+/* Actions. PSM_ACT_NONE marks a non-selectable info row. */
 enum {
     PSM_ACT_NONE = 0,
-    /* actions page */
+    PSM_ACT_PAGE_GAME,
+    PSM_ACT_PAGE_VIDEO,
+    PSM_ACT_PAGE_CONTROLLER,
+    PSM_ACT_BACK,
+    /* game page */
     PSM_ACT_QUICK_SAVE,
     PSM_ACT_QUICK_LOAD,
     PSM_ACT_SAVE_MENU,
     PSM_ACT_MEMCARDS,
     PSM_ACT_DISC,
-    PSM_ACT_SCANLINES,
-    PSM_ACT_FASTFWD,
-    PSM_ACT_FULLSCREEN,
-    PSM_ACT_SCREENSHOT,
     PSM_ACT_QUIT,
     /* memory-card page */
     PSM_ACT_MC_FORMAT1,
@@ -31,29 +48,60 @@ enum {
     PSM_ACT_MC_EXPORT1,
     PSM_ACT_MC_IMPORT2,
     PSM_ACT_MC_EXPORT2,
-    PSM_ACT_MC_BACK
+    /* video page */
+    PSM_ACT_V_FULLSCREEN,
+    PSM_ACT_V_ASPECT,
+    PSM_ACT_V_INTERNAL,
+    PSM_ACT_V_DYNRES,
+    PSM_ACT_V_TEXFILTER,
+    PSM_ACT_V_AA,
+    PSM_ACT_V_FMVFILTER,
+    PSM_ACT_V_FMVCHROMA,
+    PSM_ACT_V_SCANLINES,
+    PSM_ACT_V_DITHER,
+    PSM_ACT_V_BLOOM,
+    PSM_ACT_V_LOD,
+    PSM_ACT_V_ANISO,
+    PSM_ACT_V_ACCURATE,
+    PSM_ACT_V_PGXP_TEX,
+    PSM_ACT_V_PGXP_DEPTH,
+    PSM_ACT_V_PGXP_COLOR,
+    PSM_ACT_V_FRAMEGEN,
+    PSM_ACT_V_PRESENT_LINEAR,
+    PSM_ACT_V_RESTART,
+    /* controller page */
+    PSM_ACT_C_P1_DEVICE,
+    PSM_ACT_C_P2_DEVICE,
+    PSM_ACT_C_P1_MODE,
+    PSM_ACT_C_P2_MODE,
+    PSM_ACT_C_REMAP_KB,
+    PSM_ACT_C_RESET_KB
 };
+
+typedef struct {
+    const char *label;   /* row text (not owned; must outlive the frame) */
+    const char *value;   /* right-aligned value, or NULL */
+    int         action;  /* PSM_ACT_* */
+    int         enabled; /* 0 => dim, not selectable (info row) */
+} PsmRow;
 
 void psx_shortcut_menu_set_open(int open);
 int  psx_shortcut_menu_is_open(void);
 int  psx_shortcut_menu_page(void);
+void psx_shortcut_menu_set_page(int page);
 void psx_shortcut_menu_move(int delta);
 int  psx_shortcut_menu_selected(void);
 int  psx_shortcut_menu_count(void);
-/* Action id for the row at `index` on the current page (or PSM_ACT_NONE). */
 int  psx_shortcut_menu_action_at(int index);
-/* Action id of the current selection. */
 int  psx_shortcut_menu_action(void);
-/* Switch to a page (0 = actions, 1 = memory cards); resets selection. */
-void psx_shortcut_menu_set_page(int page);
-/* Mark the panel dirty so it re-renders with fresh status. */
-void psx_shortcut_menu_refresh(void);
 
-/* Live status supplied by the host. */
-void psx_shortcut_menu_set_status(int scanlines_on, int fastfwd_on,
-                                  int fullscreen_on, int disc_count,
-                                  int disc_mounted);
-void psx_shortcut_menu_set_memcard_paths(const char *slot1, const char *slot2);
+void psx_shortcut_menu_set_title(const char *title);
+void psx_shortcut_menu_set_rows(const PsmRow *rows, int count);
+/* Non-NULL while waiting for the next input to bind: draws a prompt. */
+void psx_shortcut_menu_set_capturing(const char *prompt);
+const char *psx_shortcut_menu_capturing(void);
+void psx_shortcut_menu_set_hint(const char *hint);
+void psx_shortcut_menu_refresh(void);
 
 int  psx_shortcut_menu_needs_present(void);
 int  psx_shortcut_menu_overlay_image(const uint32_t **pixels, int *w, int *h);

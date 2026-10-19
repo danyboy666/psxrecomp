@@ -1,28 +1,20 @@
-/* psx_shortcut_menu.c - in-game shortcut menu.
+/* psx_shortcut_menu.c - in-game shortcut menu (generic list renderer).
  *
- * A host-drawn, full-screen menu opened from within the game (default F1).
- * Two pages: quick actions (save states, disc, display toggles, screenshot,
- * quit) and a virtual memory-card manager (format / import / export the
- * slot .mcd images). Rendering mirrors psx_savestate_menu.c so it composites
- * through the same full-screen host-overlay slot.
+ * The host owns the page graph and builds the rows for the current page; this
+ * module stores the selection and draws a centred, category-style list with a
+ * title bar, value column and footer. Rendering mirrors psx_savestate_menu.c
+ * so it composites through the same full-screen host-overlay slot.
  */
 
 #include "psx_shortcut_menu.h"
-
-#include "host_keymap.h"
-#include "memcard.h"
-#include "savestate.h"
 
 #include <stdio.h>
 #include <string.h>
 
 #define PSM_W 640
 #define PSM_H 480
-#define PSM_ROW_H 40
-#define PSM_ROW_GAP 4
-#define PSM_ROWS_X 60
-#define PSM_ROWS_W 520
-#define PSM_ROWS_Y 96
+#define PSM_MAX_ROWS 16
+#define PSM_TITLE_MAX 64
 
 /* Public-domain 8x8 ASCII 32..90 subset from font8x8_basic. */
 static const uint8_t FONT8[59][8] = {
@@ -58,41 +50,17 @@ static const uint8_t FONT8[59][8] = {
     {0x7F,0x63,0x31,0x18,0x4C,0x66,0x7F,0x00},
 };
 
-/* Actions page row table. */
-typedef struct { int action; const char *label; } PsmRow;
-static const PsmRow kActions[] = {
-    { PSM_ACT_QUICK_SAVE,   "QUICK SAVE (SLOT 1)" },
-    { PSM_ACT_QUICK_LOAD,   "QUICK LOAD (SLOT 1)" },
-    { PSM_ACT_SAVE_MENU,    "SAVE STATES..." },
-    { PSM_ACT_MEMCARDS,     "MEMORY CARDS..." },
-    { PSM_ACT_DISC,         "CHANGE DISC" },
-    { PSM_ACT_SCANLINES,    "SCANLINES" },
-    { PSM_ACT_FASTFWD,      "FAST FORWARD" },
-    { PSM_ACT_FULLSCREEN,   "FULLSCREEN" },
-    { PSM_ACT_QUIT,         "QUIT TO DESKTOP" },
-};
-static const PsmRow kMemcards[] = {
-    { PSM_ACT_NONE,         "CARD 1" },
-    { PSM_ACT_NONE,         "CARD 2" },
-    { PSM_ACT_MC_FORMAT1,   "FORMAT CARD 1" },
-    { PSM_ACT_MC_FORMAT2,   "FORMAT CARD 2" },
-    { PSM_ACT_MC_IMPORT1,   "IMPORT CARD 1 (.MCD)..." },
-    { PSM_ACT_MC_EXPORT1,   "EXPORT CARD 1 (.MCD)..." },
-    { PSM_ACT_MC_IMPORT2,   "IMPORT CARD 2 (.MCD)..." },
-    { PSM_ACT_MC_EXPORT2,   "EXPORT CARD 2 (.MCD)..." },
-    { PSM_ACT_MC_BACK,      "BACK" },
-};
-
-static int s_open;
-static int s_page;         /* 0 = actions, 1 = memory cards */
-static int s_selected;
-static int s_dirty = 1;
+static int      s_open;
+static int      s_page;
+static int      s_selected;
+static int      s_dirty = 1;
 static uint32_t s_panel[PSM_W * PSM_H];
 
-/* Host status. */
-static int s_scanlines, s_fastfwd, s_fullscreen;
-static int s_disc_count = 1, s_disc_mounted = 1;
-static char s_card[2][512];
+static char     s_title[PSM_TITLE_MAX];
+static PsmRow   s_rows[PSM_MAX_ROWS];
+static int      s_row_count;
+static char     s_capturing[96];
+static char     s_hint[96];
 
 static void fill_rect(uint32_t *dst, int x0, int y0, int w, int h, uint32_t col)
 {
@@ -148,93 +116,59 @@ static void draw_text(uint32_t *dst, int x, int y, const char *s,
     }
 }
 
-static int rows_count(void)
+static int choose_row_h(void)
 {
-    if (s_page == 1) return (int)(sizeof(kMemcards) / sizeof(kMemcards[0]));
-    return (int)(sizeof(kActions) / sizeof(kActions[0]));
-}
-
-static const PsmRow *rows_table(void)
-{
-    return (s_page == 1) ? kMemcards : kActions;
-}
-
-/* Human-readable one-line summary of a .mcd path, e.g. "3/15 BLOCKS". */
-static void card_status(const char *path, char *out, size_t cap)
-{
-    MemcardSummary s;
-    if (!out || cap == 0) return;
-    if (!path || !path[0]) { snprintf(out, cap, "EMPTY"); return; }
-    memcard_summary_path(path, &s);
-    if (!s.exists)      { snprintf(out, cap, "NO FILE"); return; }
-    if (!s.valid)       { snprintf(out, cap, "INVALID"); return; }
-    snprintf(out, cap, "%d/15 BLOCKS USED", s.used_blocks);
-}
-
-static const char *onoff(int v) { return v ? "ON" : "OFF"; }
-
-static void row_value(int action, char *out, size_t cap)
-{
-    switch (action) {
-    case PSM_ACT_SCANLINES:  snprintf(out, cap, "%s", onoff(s_scanlines)); break;
-    case PSM_ACT_FASTFWD:    snprintf(out, cap, "%s", onoff(s_fastfwd)); break;
-    case PSM_ACT_FULLSCREEN: snprintf(out, cap, "%s", onoff(s_fullscreen)); break;
-    case PSM_ACT_DISC:
-        if (s_disc_count > 1)
-            snprintf(out, cap, "DISC %d/%d", s_disc_mounted, s_disc_count);
-        else
-            snprintf(out, cap, "SINGLE DISC");
-        break;
-    default: out[0] = '\0'; break;
-    }
+    if (s_row_count <= 0) return 40;
+    if (s_row_count > 12) return 28;
+    if (s_row_count > 8)  return 34;
+    return 40;
 }
 
 static void rasterize_panel(void)
 {
-    int i, n = rows_count();
-    char buf[128], key[32];
+    int i, row_h = choose_row_h();
+    int gap = (s_row_count > 12) ? 3 : (s_row_count > 8 ? 4 : 5);
+    int block = s_row_count * (row_h + gap) - gap;
+    int y0 = 84 + (336 - block) / 2;
+    if (y0 < 78) y0 = 78;
 
     for (i = 0; i < PSM_W * PSM_H; i++)
         s_panel[i] = 0xE00B0D14u;
 
-    fill_rect(s_panel, 0, 0, PSM_W, 74, 0xE0171B25u);
-    draw_text(s_panel, 28, 22, "DW7 SHORTCUT MENU", 0xFFFFD24Du, 2);
-    host_keymap_label(HOST_KEYMAP_SHORTCUT_MENU, key, sizeof(key));
-    snprintf(buf, sizeof(buf), "%s TOGGLE", key[0] ? key : "F1");
-    draw_text(s_panel, 420, 28, buf, 0xFFB8BDC8u, 1);
+    fill_rect(s_panel, 0, 0, PSM_W, 66, 0xE0171B25u);
+    draw_text(s_panel, 28, 20, s_title[0] ? s_title : "DW7 MENU", 0xFFFFD24Du, 2);
 
-    for (i = 0; i < n; i++) {
-        const PsmRow *r = &rows_table()[i];
-        int y = PSM_ROWS_Y + i * (PSM_ROW_H + PSM_ROW_GAP);
-        int sel = (i == s_selected);
-        int is_info = (s_page == 1 && i < 2) || (r->action == PSM_ACT_NONE);
+    for (i = 0; i < s_row_count; i++) {
+        const PsmRow *r = &s_rows[i];
+        int y = y0 + i * (row_h + gap);
+        int sel = (i == s_selected) && r->enabled;
         uint32_t bg = sel ? 0xFF3A2F12u : 0xFF141822u;
-        uint32_t fg = sel ? 0xFFFFD24Du : 0xFFDDE1E8u;
-        char val[128];
-
-        fill_rect(s_panel, PSM_ROWS_X, y, PSM_ROWS_W, PSM_ROW_H, bg);
-        stroke_rect(s_panel, PSM_ROWS_X, y, PSM_ROWS_W, PSM_ROW_H,
+        uint32_t fg = !r->enabled ? 0xFF7F8796u : (sel ? 0xFFFFD24Du : 0xFFDDE1E8u);
+        fill_rect(s_panel, 60, y, 520, row_h, bg);
+        stroke_rect(s_panel, 60, y, 520, row_h,
                     sel ? 0xFFFFD24Du : 0xFF262D3Au);
-
-        if (s_page == 1 && i < 2) {
-            /* Card info rows: label + summary. */
-            draw_text(s_panel, PSM_ROWS_X + 16, y + 6, r->label, fg, 1);
-            card_status(s_card[i], val, sizeof(val));
-            draw_text(s_panel, PSM_ROWS_X + 16, y + 20, val, 0xFF9AA3B2u, 1);
-        } else {
-            draw_text(s_panel, PSM_ROWS_X + 16, y + 14, r->label, fg, 1);
-            row_value(r->action, val, sizeof(val));
-            if (val[0])
-                draw_text(s_panel, PSM_ROWS_X + PSM_ROWS_W - 16 - (int)strlen(val) * 8,
-                          y + 14, val, sel ? 0xFFFFE7A0u : 0xFF9AA3B2u, 1);
+        if (sel)
+            draw_text(s_panel, 68, y + (row_h - 8) / 2, ">", 0xFFFFD24Du, 1);
+        draw_text(s_panel, 84, y + (row_h - 8) / 2, r->label, fg, 1);
+        if (r->value && r->value[0]) {
+            int vw = (int)strlen(r->value) * 8;
+            draw_text(s_panel, 60 + 520 - 16 - vw, y + (row_h - 8) / 2, r->value,
+                      sel ? 0xFFFFE7A0u : 0xFF9AA3B2u, 1);
         }
-        if (sel && !is_info)
-            draw_text(s_panel, PSM_ROWS_X + 6, y + 14, ">", 0xFFFFD24Du, 1);
     }
 
     fill_rect(s_panel, 0, PSM_H - 44, PSM_W, 44, 0xE0171B25u);
     draw_text(s_panel, 28, PSM_H - 30,
-              "UP/DOWN MOVE   ENTER/X SELECT   ESC/B BACK", 0xFFB8BDC8u, 1);
+              s_hint[0] ? s_hint
+                        : "UP/DOWN MOVE   ENTER/X SELECT   ESC/B BACK",
+              0xFFB8BDC8u, 1);
+
+    if (s_capturing[0]) {
+        fill_rect(s_panel, 120, 200, 400, 80, 0xE0171B25u);
+        stroke_rect(s_panel, 120, 200, 400, 80, 0xFFFFD24Du);
+        draw_text(s_panel, 140, 220, s_capturing, 0xFFFFD24Du, 1);
+        draw_text(s_panel, 140, 244, "PRESS A KEY OR BUTTON (ESC CANCEL)", 0xFFB8BDC8u, 1);
+    }
     s_dirty = 0;
 }
 
@@ -242,65 +176,78 @@ void psx_shortcut_menu_set_open(int open)
 {
     if (s_open != (open ? 1 : 0)) {
         s_open = open ? 1 : 0;
-        if (s_open) { s_page = 0; s_selected = 0; }
         s_dirty = 1;
     }
 }
 
-int psx_shortcut_menu_is_open(void) { return s_open; }
-int psx_shortcut_menu_page(void)    { return s_page; }
-int psx_shortcut_menu_selected(void){ return s_selected; }
-int psx_shortcut_menu_count(void)   { return rows_count(); }
+int  psx_shortcut_menu_is_open(void) { return s_open; }
+int  psx_shortcut_menu_page(void)    { return s_page; }
+int  psx_shortcut_menu_selected(void){ return s_selected; }
+int  psx_shortcut_menu_count(void)   { return s_row_count; }
 
-int psx_shortcut_menu_action_at(int index)
+void psx_shortcut_menu_set_page(int page)
 {
-    int n = rows_count();
-    if (index < 0 || index >= n) return PSM_ACT_NONE;
-    return rows_table()[index].action;
-}
-
-int psx_shortcut_menu_action(void)
-{
-    return psx_shortcut_menu_action_at(s_selected);
+    s_page = page;
+    s_selected = 0;
+    s_dirty = 1;
+    /* Skip a leading info row. */
+    if (s_row_count > 0 && s_rows[0].enabled && s_rows[0].action == PSM_ACT_NONE)
+        s_selected = (s_row_count > 1) ? 1 : 0;
 }
 
 void psx_shortcut_menu_move(int delta)
 {
-    int n = rows_count();
+    int n = s_row_count, guard = 0;
     if (n <= 0) return;
-    s_selected += delta;
-    while (s_selected < 0) s_selected += n;
-    while (s_selected >= n) s_selected -= n;
+    do {
+        s_selected += delta;
+        while (s_selected < 0) s_selected += n;
+        while (s_selected >= n) s_selected -= n;
+        guard++;
+    } while (!s_rows[s_selected].enabled && guard <= n);
     s_dirty = 1;
 }
 
-void psx_shortcut_menu_set_page(int page)
+int psx_shortcut_menu_action_at(int index)
 {
-    s_page = (page == 1) ? 1 : 0;
-    s_selected = 0;
+    if (index < 0 || index >= s_row_count) return PSM_ACT_NONE;
+    return s_rows[index].enabled ? s_rows[index].action : PSM_ACT_NONE;
+}
+
+int psx_shortcut_menu_action(void) { return psx_shortcut_menu_action_at(s_selected); }
+
+void psx_shortcut_menu_set_title(const char *title)
+{
+    snprintf(s_title, sizeof(s_title), "%s", title ? title : "");
     s_dirty = 1;
 }
+
+void psx_shortcut_menu_set_hint(const char *hint)
+{
+    snprintf(s_hint, sizeof(s_hint), "%s", hint ? hint : "");
+    s_dirty = 1;
+}
+
+void psx_shortcut_menu_set_rows(const PsmRow *rows, int count)
+{
+    int i;
+    if (count < 0) count = 0;
+    if (count > PSM_MAX_ROWS) count = PSM_MAX_ROWS;
+    for (i = 0; i < count; i++) s_rows[i] = rows[i];
+    s_row_count = count;
+    if (s_selected >= count) s_selected = count > 0 ? count - 1 : 0;
+    s_dirty = 1;
+}
+
+void psx_shortcut_menu_set_capturing(const char *prompt)
+{
+    snprintf(s_capturing, sizeof(s_capturing), "%s", prompt ? prompt : "");
+    s_dirty = 1;
+}
+
+const char *psx_shortcut_menu_capturing(void) { return s_capturing[0] ? s_capturing : NULL; }
 
 void psx_shortcut_menu_refresh(void) { s_dirty = 1; }
-
-void psx_shortcut_menu_set_status(int scanlines_on, int fastfwd_on,
-                                  int fullscreen_on, int disc_count,
-                                  int disc_mounted)
-{
-    s_scanlines = scanlines_on ? 1 : 0;
-    s_fastfwd = fastfwd_on ? 1 : 0;
-    s_fullscreen = fullscreen_on ? 1 : 0;
-    s_disc_count = disc_count > 0 ? disc_count : 1;
-    s_disc_mounted = disc_mounted > 0 ? disc_mounted : 1;
-    s_dirty = 1;
-}
-
-void psx_shortcut_menu_set_memcard_paths(const char *slot1, const char *slot2)
-{
-    snprintf(s_card[0], sizeof(s_card[0]), "%s", slot1 ? slot1 : "");
-    snprintf(s_card[1], sizeof(s_card[1]), "%s", slot2 ? slot2 : "");
-    s_dirty = 1;
-}
 
 int psx_shortcut_menu_needs_present(void) { return s_open; }
 
