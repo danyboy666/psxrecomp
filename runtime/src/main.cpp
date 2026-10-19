@@ -5006,6 +5006,17 @@ static const ControllerMap& controller_map_for(const PlayerInput& p) {
     return controller_map;
 }
 
+/* Mutable map actually used by a player: its per-GUID override if one exists,
+ * else the global map. Editing this and saving input.ini makes a rebind stick. */
+static ControllerMap& controller_map_mut_for(int player) {
+    PlayerInput& p = g_players[player];
+    if (p.guid[0]) {
+        auto it = controller_maps_by_guid.find(p.guid);
+        if (it != controller_maps_by_guid.end()) return it->second;
+    }
+    return controller_map;
+}
+
 static std::string trim_copy(const std::string& s) {
     size_t first = 0;
     while (first < s.size() && std::isspace((unsigned char)s[first])) first++;
@@ -5302,11 +5313,14 @@ static std::string default_input_ini_text(void) {
         "rs_right = rightx+\n";
 }
 
+static std::filesystem::path g_input_ini_path;
+
 static void load_input_config(const char* argv0) {
     set_default_controller_mapping();
 
     namespace fs = std::filesystem;
     fs::path config_path = exe_dir_from_argv(argv0) / "input.ini";
+    g_input_ini_path = config_path;
     std::error_code ec;
     if (!fs::exists(config_path, ec)) {
         std::ofstream out(config_path, std::ios::binary);
@@ -5386,6 +5400,60 @@ static void load_input_config(const char* argv0) {
      * first run). The launcher may have just edited+saved this file; we re-read
      * it here so the runtime always reflects the current bindings. */
     psx_keybinds_init(argv0);
+}
+
+/* ---- gamepad mapping: display + persistence ---- */
+static std::string controller_source_name(const ControllerSource& s)
+{
+    const char *n = nullptr;
+    switch (s.kind) {
+    case ControllerSource::Kind::Button:
+        n = SDL_GameControllerGetStringForButton((SDL_GameControllerButton)s.id);
+        return n ? n : "?";
+    case ControllerSource::Kind::AxisPositive:
+    case ControllerSource::Kind::AxisNegative:
+        n = SDL_GameControllerGetStringForAxis((SDL_GameControllerAxis)s.id);
+        return std::string(n ? n : "?") +
+               (s.kind == ControllerSource::Kind::AxisPositive ? "+" : "-");
+    default:
+        return "-";
+    }
+}
+
+static std::string controller_sources_name(const std::vector<ControllerSource>& v)
+{
+    std::string out;
+    for (size_t i = 0; i < v.size(); i++) {
+        if (i) out += ",";
+        out += controller_source_name(v[i]);
+    }
+    return out.empty() ? "-" : out;
+}
+
+/* Rewrite input.ini from the live maps (global + per-GUID). The loader
+ * re-reads this file on the next launch, so rebinds persist. */
+static void save_input_ini(void)
+{
+    if (g_input_ini_path.empty()) return;
+    std::ofstream out(g_input_ini_path, std::ios::binary);
+    if (!out) return;
+    out << "; PSXRecomp input mapping (written by the in-game menu).\n"
+           "; Sources: SDL/Xbox button names (a,b,x,y,back,start,leftshoulder,\n"
+           "; rightshoulder,lefttrigger,righttrigger,leftstick,rightstick,\n"
+           "; dpup,dpdown,dpleft,dpright,leftx-/leftx+,lefty-/lefty+,...).\n\n"
+           "[controller]\n"
+           "enabled = true\n"
+           "device = 0\n"
+           "deadzone = 3277\n\n"
+           "[mapping]\n";
+    for (const auto& e : controller_map)
+        out << e.ini_name << " = " << controller_sources_name(e.sources) << "\n";
+    for (const auto& kv : controller_maps_by_guid) {
+        out << "\n[mapping." << kv.first << "]\n";
+        for (const auto& e : kv.second)
+            out << e.ini_name << " = " << controller_sources_name(e.sources) << "\n";
+    }
+    out.flush();
 }
 
 static PsxJogconFfbBackend player_ffb_backend(PlayerInput& p) {
@@ -8686,8 +8754,31 @@ static void shortcut_build_rows(int page)
         rows[n++] = { "PLAYER 2 PAD MODE", m2, PSM_ACT_C_P2_MODE, 1 };
         rows[n++] = { "REMAP P1 KEYS...", NULL, PSM_ACT_C_REMAP_KB, 1 };
         rows[n++] = { "RESET P1 KEYS",    NULL, PSM_ACT_C_RESET_KB, 1 };
+        rows[n++] = { "REMAP P1 PAD BUTTONS...", NULL, PSM_ACT_C_REMAP_PAD, 1 };
+        rows[n++] = { "RESET P1 PAD BINDINGS",   NULL, PSM_ACT_C_RESET_PAD, 1 };
         rows[n++] = { "BACK", NULL, PSM_ACT_BACK, 1 };
         psx_shortcut_menu_set_hint("ENTER/X CYCLE/SELECT   ESC/B BACK");
+        break;
+    }
+
+    case PSM_PAGE_PADKEYS: {
+        static const char* kLabels[16] = {
+            "UP", "DOWN", "LEFT", "RIGHT", "CROSS (X)", "CIRCLE (O)", "SQUARE",
+            "TRIANGLE", "L1", "R1", "L2", "R2", "L3", "R3", "START", "SELECT"
+        };
+        static char pvals[16][48];
+        const ControllerMap& cm = controller_map_for(g_players[0]);
+        psx_shortcut_menu_set_title("REMAP PAD  P1");
+        for (int i = 0; i < 16; i++) {
+            std::string v = controller_sources_name(cm[i].sources);
+            std::snprintf(pvals[i], sizeof(pvals[i]), "%s", v.c_str());
+            rows[n].label = kLabels[i];
+            rows[n].value = pvals[i];
+            rows[n].action = 512 + i;   /* pad control index offset */
+            rows[n].enabled = 1;
+            n++;
+        }
+        psx_shortcut_menu_set_hint("ENTER/X REBIND   ESC/B BACK");
         break;
     }
 
@@ -8728,6 +8819,36 @@ static void shortcut_begin_capture(int player, int button)
     char prompt[96];
     std::snprintf(prompt, sizeof(prompt), "REBIND: %s", psx_keybinds_button_label(button));
     psx_shortcut_menu_set_capturing(prompt);
+}
+
+static void shortcut_cancel_capture(void);
+
+static void shortcut_begin_pad_capture(int idx)
+{
+    shortcut_capture = 2;
+    shortcut_capture_player = 0;
+    shortcut_capture_button = idx;
+    char prompt[96];
+    const char *nm = (idx >= 0 && idx < 16) ? controller_map[idx].ini_name : "?";
+    std::snprintf(prompt, sizeof(prompt), "PRESS A PAD BUTTON FOR %s", nm);
+    psx_shortcut_menu_set_capturing(prompt);
+}
+
+static void shortcut_capture_pad_button(int sdl_button)
+{
+    ControllerMap &m = controller_map_mut_for(shortcut_capture_player);
+    int idx = shortcut_capture_button;
+    if (idx >= 0 && idx < (int)m.size()) {
+        ControllerSource src;
+        src.kind = ControllerSource::Kind::Button;
+        src.id = sdl_button;
+        m[idx].sources.clear();
+        m[idx].sources.push_back(src);
+        save_input_ini();
+        host_osd_push("Pad button rebound", 1200);
+    }
+    shortcut_cancel_capture();
+    shortcut_build_rows(PSM_PAGE_PADKEYS);
 }
 
 static void shortcut_cancel_capture(void)
@@ -8796,7 +8917,11 @@ static void shortcut_menu_activate(void)
 {
     int act = psx_shortcut_menu_action();
 
-    /* Remap rows use 256+button. */
+    /* Remap rows: 256+button = keyboard, 512+control = gamepad. */
+    if (act >= 512) {
+        shortcut_begin_pad_capture(act - 512);
+        return;
+    }
     if (act >= 256) {
         shortcut_begin_capture(0, act - 256);
         return;
@@ -8966,6 +9091,16 @@ static void shortcut_menu_activate(void)
         if (psx_shortcut_menu_page() == PSM_PAGE_KEYS) shortcut_build_rows(PSM_PAGE_KEYS);
         else shortcut_build_rows(PSM_PAGE_CONTROLLER);
         break;
+    case PSM_ACT_C_REMAP_PAD:
+        psx_shortcut_menu_set_page(PSM_PAGE_PADKEYS);
+        shortcut_build_rows(PSM_PAGE_PADKEYS);
+        break;
+    case PSM_ACT_C_RESET_PAD:
+        set_default_controller_mapping_into(controller_map_mut_for(0));
+        save_input_ini();
+        host_osd_push("P1 pad bindings reset", 1400);
+        shortcut_build_rows(PSM_PAGE_CONTROLLER);
+        break;
 
     default:
         break;
@@ -9005,7 +9140,7 @@ static void shortcut_menu_handle_key(SDL_Keycode key, SDL_Scancode scancode,
         return;
     if (shortcut_capture) {
         if (key == SDLK_ESCAPE) { shortcut_cancel_capture(); return; }
-        shortcut_capture_key(scancode);
+        if (shortcut_capture == 1) shortcut_capture_key(scancode);
         return;
     }
     if (shortcut_menu_open_key && key == shortcut_menu_open_key)
@@ -9081,6 +9216,9 @@ static void shortcut_menu_host_pause_loop(void)
             } else if (ev.type == SDL_CONTROLLERDEVICEREMOVED) {
                 close_controller();
                 refresh_player_devices();
+            } else if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+                if (shortcut_capture == 2)
+                    shortcut_capture_pad_button((int)ev.gbutton.button);
             } else if (ev.type == SDL_KEYDOWN) {
 #if defined(PSX_SDL3)
                 const SDL_Keymod mod = ev.key.mod;

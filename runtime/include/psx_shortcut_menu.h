@@ -22,7 +22,8 @@ enum {
     PSM_PAGE_MEMCARDS,
     PSM_PAGE_VIDEO,
     PSM_PAGE_CONTROLLER,
-    PSM_PAGE_KEYS
+    PSM_PAGE_KEYS,
+    PSM_PAGE_PADKEYS
 };
 
 #define PSM_MAX_ROWS 16
@@ -75,7 +76,9 @@ enum {
     PSM_ACT_C_P1_MODE,
     PSM_ACT_C_P2_MODE,
     PSM_ACT_C_REMAP_KB,
-    PSM_ACT_C_RESET_KB
+    PSM_ACT_C_RESET_KB,
+    PSM_ACT_C_REMAP_PAD,
+    PSM_ACT_C_RESET_PAD
 };
 
 typedef struct {

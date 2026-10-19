@@ -119,15 +119,15 @@ static void draw_text(uint32_t *dst, int x, int y, const char *s,
 static int choose_row_h(void)
 {
     if (s_row_count <= 0) return 40;
-    if (s_row_count > 12) return 28;
-    if (s_row_count > 8)  return 34;
+    if (s_row_count > 14) return 19;
+    if (s_row_count > 8)  return 30;
     return 40;
 }
 
 static void rasterize_panel(void)
 {
     int i, row_h = choose_row_h();
-    int gap = (s_row_count > 12) ? 3 : (s_row_count > 8 ? 4 : 5);
+    int gap = (s_row_count > 14) ? 2 : (s_row_count > 8 ? 4 : 5);
     int block = s_row_count * (row_h + gap) - gap;
     int y0 = 84 + (336 - block) / 2;
     if (y0 < 78) y0 = 78;
