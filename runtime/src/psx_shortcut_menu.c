@@ -183,20 +183,22 @@ static void vgrad(uint32_t *dst, int x, int y, int w, int h, uint32_t top, uint3
     }
 }
 
-#define PSM_C_BG_TOP    0xE8170A2Eu
-#define PSM_C_BG_BOT    0xE80A0517u
-#define PSM_C_GLASS     0xCC1E1240u
-#define PSM_C_GLASS_HI  0xD0261748u
-#define PSM_C_ROW       0xC8180E30u
-#define PSM_C_ROW_SEL   0xE04B1C86u
-#define PSM_C_BORDER    0xA05A348Cu
-#define PSM_C_BORDER_SEL 0xFFD9B6FFu
-#define PSM_C_ACCENT    0xFFB45CFFu
-#define PSM_C_TITLE     0xFFF0E6FFu
-#define PSM_C_TEXT      0xFFE9E1FAu
-#define PSM_C_DIM       0xFF9C8DB8u
-#define PSM_C_VALUE     0xFFC7B2E6u
-#define PSM_C_VALUE_SEL 0xFFFFE9A8u
+/* Palette from danyboy666/Modern-UI (Material-3 dark): slate surfaces,
+ * purple secondary container, cyan primary accents. */
+#define PSM_C_BG_TOP    0xE80F131Cu
+#define PSM_C_BG_BOT    0xE80A0E17u
+#define PSM_C_GLASS     0xC8181B25u
+#define PSM_C_GLASS_HI  0xD01C1F29u
+#define PSM_C_ROW       0xC8181B25u
+#define PSM_C_ROW_SEL   0xD8571BC1u
+#define PSM_C_BORDER    0xB03B494Bu
+#define PSM_C_BORDER_SEL 0xFFD0BCFFu
+#define PSM_C_ACCENT    0xFF00F0FFu
+#define PSM_C_TITLE     0xFFDFE2EFu
+#define PSM_C_TEXT      0xFFDFE2EFu
+#define PSM_C_DIM       0xFF849495u
+#define PSM_C_VALUE     0xFFB9CACBu
+#define PSM_C_VALUE_SEL 0xFF7DF4FFu
 
 static void rasterize_panel(void)
 {
@@ -212,29 +214,31 @@ static void rasterize_panel(void)
     vgrad(s_panel, 0, 0, PSM_W, PSM_H, PSM_C_BG_TOP, PSM_C_BG_BOT);
 
     /* Header glass bar + accent underline. */
-    glass_panel(s_panel, 20, 12, PSM_W - 40, 54, 14, PSM_C_GLASS_HI, PSM_C_BORDER);
-    vgrad(s_panel, 21, 13, PSM_W - 42, 2, 0xFFB45CFFu, 0x00B45CFFu);
-    draw_text(s_panel, 40, 30, s_title[0] ? s_title : "DW7 MENU", PSM_C_TITLE, 2);
-    fill_rect(s_panel, 20, 68, PSM_W - 40, 2, 0x805A348Cu);
+    glass_panel(s_panel, 20, 12, PSM_W - 40, 54, 12, PSM_C_GLASS_HI, PSM_C_BORDER);
+    vgrad(s_panel, 21, 13, PSM_W - 42, 2, 0xFF00F0FFu, 0x0000F0FFu);
+    draw_text(s_panel, 40, 28, s_title[0] ? s_title : "DW7 MENU", PSM_C_TITLE, 2);
+    draw_text(s_panel, PSM_W - 40 - 9 * 8, 40, "F1  TOGGLE", PSM_C_DIM, 1);
+    draw_text(s_panel, 40, 48, "DW7 // SHORTCUTS", PSM_C_DIM, 1);
+    fill_rect(s_panel, 20, 68, PSM_W - 40, 1, 0x803B494Bu);
 
     for (i = 0; i < s_row_count; i++) {
         const PsmRow *r = &s_rows[i];
         int y = y0 + i * (row_h + gap);
         int sel = (i == s_selected) && r->enabled;
-        uint32_t fg = !r->enabled ? PSM_C_DIM : PSM_C_TEXT;
+        uint32_t fg = !r->enabled ? PSM_C_DIM : (sel ? 0xFFF3EEFFu : PSM_C_TEXT);
         uint32_t fill = sel ? PSM_C_ROW_SEL : PSM_C_ROW;
         uint32_t border = sel ? PSM_C_BORDER_SEL : PSM_C_BORDER;
         int rr = (row_h >= 28) ? 8 : 5;
 
         if (sel) {
             /* Soft glow: a slightly larger translucent card behind the row. */
-            fill_round_rect(s_panel, 54, y - 1, 532, row_h + 2, rr + 2, 0x406B2A9Eu);
+            fill_round_rect(s_panel, 54, y - 1, 532, row_h + 2, rr + 2, 0x4000F0FFu);
         }
         glass_panel(s_panel, 60, y, 520, row_h, rr, fill, border);
         if (sel) {
             fill_round_rect(s_panel, 64, y + 4, 4, row_h - 8, 2, PSM_C_ACCENT);
             draw_text(s_panel, 74, y + (row_h - 8) / 2, ">", PSM_C_ACCENT, 1);
-            fg = PSM_C_TITLE;
+            fg = 0xFFF3EEFFu;
         }
         draw_text(s_panel, sel ? 92 : 84, y + (row_h - 8) / 2, r->label, fg, 1);
         if (r->value && r->value[0]) {

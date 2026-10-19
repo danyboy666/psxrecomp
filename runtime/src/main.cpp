@@ -8995,6 +8995,7 @@ static void shortcut_menu_activate(void)
         int i, n = 5;
         for (i = 0; i < n; i++) if (seq[i] == v.internal_resolution) break;
         int next = seq[(i + 1) % n];
+        g_video_internal_res = next;   /* reflect in the UI immediately */
         shortcut_video_apply_p4_set(1, next);
         host_osd_push("Upscaling set - restart to apply", 1800);
         shortcut_build_rows(PSM_PAGE_VIDEO);
@@ -9076,6 +9077,7 @@ static void shortcut_menu_activate(void)
         psx_video_current(&v);
         v.fullscreen = 0;
         v.internal_resolution = PSX_IR_NATIVE;   /* restart to apply */
+        g_video_internal_res = PSX_IR_NATIVE;
         v.dynamic_resolution = 0;
         v.texture_filter = PSX_TEXTURE_FILTER_NEAREST;
         v.fmv_filter = PSXRecompV4::VIDEO_FMV_FILTER_DEFAULT;
