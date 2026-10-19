@@ -1866,6 +1866,7 @@ static void mc_process_byte(uint8_t tx_byte) {
     case MC_READ_END: {
         mc_state = MC_IDLE;
         sio_mc_read_done++;
+        sio_stat |= SIO_STAT_ACK; /* terminal byte ACK (IRQ7 arm) */
         extern void card_read_summary_record(uint8_t slot, uint8_t cmd,
                                              uint16_t sector,
                                              uint8_t checksum,
@@ -1935,6 +1936,10 @@ static void mc_process_byte(uint8_t tx_byte) {
         mc_state = MC_IDLE;
         sio_rx_data = mc_checksum;
         mc_flag = 0x00; /* Clear "new data" flag after first write */
+        /* Hardware ACKs every received byte, including the terminal one.
+         * Without this the card-write completion never arms IRQ7 and a game
+         * waiting for it (DW7's save confirm) hangs forever. */
+        sio_stat |= SIO_STAT_ACK;
         break;
 
     default:

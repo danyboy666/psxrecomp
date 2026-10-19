@@ -70,6 +70,7 @@ enum {
     PSM_ACT_V_FRAMEGEN,
     PSM_ACT_V_PRESENT_LINEAR,
     PSM_ACT_V_RESTART,
+    PSM_ACT_V_RESTORE,
     /* controller page */
     PSM_ACT_C_P1_DEVICE,
     PSM_ACT_C_P2_DEVICE,

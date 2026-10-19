@@ -134,51 +134,128 @@ static void choose_layout(int *out_row_h, int *out_gap)
     *out_gap = gap;
 }
 
+/* ---- glass-purple chrome helpers ---- */
+static int psm_isqrt(int v)
+{
+    int r = 0;
+    while ((r + 1) * (r + 1) <= v) r++;
+    return r;
+}
+
+static void fill_round_rect(uint32_t *dst, int x, int y, int w, int h, int r, uint32_t col)
+{
+    int row;
+    if (r < 1) r = 1;
+    if (w <= 0 || h <= 0) return;
+    if (r * 2 > w) r = w / 2;
+    if (r * 2 > h) r = h / 2;
+    for (row = 0; row < h; row++) {
+        int inset = 0;
+        if (row < r) {
+            int dy = r - row;
+            inset = r - psm_isqrt(r * r - dy * dy);
+        } else if (row >= h - r) {
+            int dy = row - (h - r - 1);
+            inset = r - psm_isqrt(r * r - dy * dy);
+        }
+        fill_rect(dst, x + inset, y + row, w - 2 * inset, 1, col);
+    }
+}
+
+static void glass_panel(uint32_t *dst, int x, int y, int w, int h, int r,
+                        uint32_t fill, uint32_t border)
+{
+    fill_round_rect(dst, x, y, w, h, r, border);
+    fill_round_rect(dst, x + 1, y + 1, w - 2, h - 2, r > 1 ? r - 1 : 1, fill);
+}
+
+/* Vertical gradient (top colour to bottom colour). */
+static void vgrad(uint32_t *dst, int x, int y, int w, int h, uint32_t top, uint32_t bot)
+{
+    int row;
+    for (row = 0; row < h; row++) {
+        unsigned t = (unsigned)(row * 255 / (h > 1 ? h - 1 : 1));
+        unsigned a = ((top >> 24) * (255 - t) + (bot >> 24) * t) / 255;
+        unsigned r = (((top >> 16) & 0xFF) * (255 - t) + ((bot >> 16) & 0xFF) * t) / 255;
+        unsigned g = (((top >> 8) & 0xFF) * (255 - t) + ((bot >> 8) & 0xFF) * t) / 255;
+        unsigned b = ((top & 0xFF) * (255 - t) + (bot & 0xFF) * t) / 255;
+        fill_rect(dst, x, y + row, w, 1, (a << 24) | (r << 16) | (g << 8) | b);
+    }
+}
+
+#define PSM_C_BG_TOP    0xE8170A2Eu
+#define PSM_C_BG_BOT    0xE80A0517u
+#define PSM_C_GLASS     0xCC1E1240u
+#define PSM_C_GLASS_HI  0xD0261748u
+#define PSM_C_ROW       0xC8180E30u
+#define PSM_C_ROW_SEL   0xE04B1C86u
+#define PSM_C_BORDER    0xA05A348Cu
+#define PSM_C_BORDER_SEL 0xFFD9B6FFu
+#define PSM_C_ACCENT    0xFFB45CFFu
+#define PSM_C_TITLE     0xFFF0E6FFu
+#define PSM_C_TEXT      0xFFE9E1FAu
+#define PSM_C_DIM       0xFF9C8DB8u
+#define PSM_C_VALUE     0xFFC7B2E6u
+#define PSM_C_VALUE_SEL 0xFFFFE9A8u
+
 static void rasterize_panel(void)
 {
     int i, row_h, gap;
     int block, y0;
+
     choose_layout(&row_h, &gap);
     block = s_row_count * (row_h + gap) - gap;
     y0 = PSM_AREA_TOP + (PSM_AREA_BOTTOM - PSM_AREA_TOP - block) / 2;
     if (y0 < 76) y0 = 76;
 
-    for (i = 0; i < PSM_W * PSM_H; i++)
-        s_panel[i] = 0xE00B0D14u;
+    /* Deep-purple glass backdrop. */
+    vgrad(s_panel, 0, 0, PSM_W, PSM_H, PSM_C_BG_TOP, PSM_C_BG_BOT);
 
-    fill_rect(s_panel, 0, 0, PSM_W, 66, 0xE0171B25u);
-    draw_text(s_panel, 28, 20, s_title[0] ? s_title : "DW7 MENU", 0xFFFFD24Du, 2);
+    /* Header glass bar + accent underline. */
+    glass_panel(s_panel, 20, 12, PSM_W - 40, 54, 14, PSM_C_GLASS_HI, PSM_C_BORDER);
+    vgrad(s_panel, 21, 13, PSM_W - 42, 2, 0xFFB45CFFu, 0x00B45CFFu);
+    draw_text(s_panel, 40, 30, s_title[0] ? s_title : "DW7 MENU", PSM_C_TITLE, 2);
+    fill_rect(s_panel, 20, 68, PSM_W - 40, 2, 0x805A348Cu);
 
     for (i = 0; i < s_row_count; i++) {
         const PsmRow *r = &s_rows[i];
         int y = y0 + i * (row_h + gap);
         int sel = (i == s_selected) && r->enabled;
-        uint32_t bg = sel ? 0xFF3A2F12u : 0xFF141822u;
-        uint32_t fg = !r->enabled ? 0xFF7F8796u : (sel ? 0xFFFFD24Du : 0xFFDDE1E8u);
-        fill_rect(s_panel, 60, y, 520, row_h, bg);
-        stroke_rect(s_panel, 60, y, 520, row_h,
-                    sel ? 0xFFFFD24Du : 0xFF262D3Au);
-        if (sel)
-            draw_text(s_panel, 68, y + (row_h - 8) / 2, ">", 0xFFFFD24Du, 1);
-        draw_text(s_panel, 84, y + (row_h - 8) / 2, r->label, fg, 1);
+        uint32_t fg = !r->enabled ? PSM_C_DIM : PSM_C_TEXT;
+        uint32_t fill = sel ? PSM_C_ROW_SEL : PSM_C_ROW;
+        uint32_t border = sel ? PSM_C_BORDER_SEL : PSM_C_BORDER;
+        int rr = (row_h >= 28) ? 8 : 5;
+
+        if (sel) {
+            /* Soft glow: a slightly larger translucent card behind the row. */
+            fill_round_rect(s_panel, 54, y - 1, 532, row_h + 2, rr + 2, 0x406B2A9Eu);
+        }
+        glass_panel(s_panel, 60, y, 520, row_h, rr, fill, border);
+        if (sel) {
+            fill_round_rect(s_panel, 64, y + 4, 4, row_h - 8, 2, PSM_C_ACCENT);
+            draw_text(s_panel, 74, y + (row_h - 8) / 2, ">", PSM_C_ACCENT, 1);
+            fg = PSM_C_TITLE;
+        }
+        draw_text(s_panel, sel ? 92 : 84, y + (row_h - 8) / 2, r->label, fg, 1);
         if (r->value && r->value[0]) {
             int vw = (int)strlen(r->value) * 8;
             draw_text(s_panel, 60 + 520 - 16 - vw, y + (row_h - 8) / 2, r->value,
-                      sel ? 0xFFFFE7A0u : 0xFF9AA3B2u, 1);
+                      sel ? PSM_C_VALUE_SEL : PSM_C_VALUE, 1);
         }
     }
 
-    fill_rect(s_panel, 0, PSM_H - 44, PSM_W, 44, 0xE0171B25u);
-    draw_text(s_panel, 28, PSM_H - 30,
+    /* Footer glass bar. */
+    glass_panel(s_panel, 20, PSM_H - 52, PSM_W - 40, 36, 12, PSM_C_GLASS, PSM_C_BORDER);
+    draw_text(s_panel, 40, PSM_H - 38,
               s_hint[0] ? s_hint
                         : "UP/DOWN MOVE   ENTER/X SELECT   ESC/B BACK",
-              0xFFB8BDC8u, 1);
+              PSM_C_DIM, 1);
 
     if (s_capturing[0]) {
-        fill_rect(s_panel, 120, 200, 400, 80, 0xE0171B25u);
-        stroke_rect(s_panel, 120, 200, 400, 80, 0xFFFFD24Du);
-        draw_text(s_panel, 140, 220, s_capturing, 0xFFFFD24Du, 1);
-        draw_text(s_panel, 140, 244, "PRESS A KEY OR BUTTON (ESC CANCEL)", 0xFFB8BDC8u, 1);
+        glass_panel(s_panel, 110, 190, 420, 96, 16, PSM_C_GLASS_HI, PSM_C_BORDER_SEL);
+        fill_rect(s_panel, 110, 190, 420, 3, PSM_C_ACCENT);
+        draw_text(s_panel, 132, 214, s_capturing, PSM_C_TITLE, 1);
+        draw_text(s_panel, 132, 240, "PRESS A KEY OR BUTTON (ESC CANCEL)", PSM_C_VALUE, 1);
     }
     s_dirty = 0;
 }

@@ -8742,6 +8742,7 @@ static void shortcut_build_rows(int page)
         rows[n++] = { "MIPMAPS + ANISO", v.lod_mipmap ? "ON" : "OFF", PSM_ACT_V_LOD, 1 };
         rows[n++] = { "ANISOTROPIC", (v.aniso >= 16 ? "16x" : v.aniso >= 8 ? "8x" : v.aniso >= 4 ? "4x" : "1x"), PSM_ACT_V_ANISO, 1 };
         rows[n++] = { "ACCURATE BLENDING", onoff(v.accurate), PSM_ACT_V_ACCURATE, 1 };
+        rows[n++] = { "RESTORE DEFAULT SETTINGS", NULL, PSM_ACT_V_RESTORE, 1 };
         rows[n++] = { "BACK", NULL, PSM_ACT_BACK, 1 };
         psx_shortcut_menu_set_hint("ENTER/X TOGGLE   ESC/B BACK");
         break;
@@ -9070,6 +9071,32 @@ static void shortcut_menu_activate(void)
         shortcut_build_rows(PSM_PAGE_VIDEO);
         break;
 
+    case PSM_ACT_V_RESTORE: {
+        PsxHostVideoSettings v;
+        psx_video_current(&v);
+        v.fullscreen = 0;
+        v.internal_resolution = PSX_IR_NATIVE;   /* restart to apply */
+        v.dynamic_resolution = 0;
+        v.texture_filter = PSX_TEXTURE_FILTER_NEAREST;
+        v.fmv_filter = PSXRecompV4::VIDEO_FMV_FILTER_DEFAULT;
+        v.scanlines = 0;
+        v.scanline_strength_pct = 50;
+        v.present_linear = 1;                    /* [video] antialiasing default */
+        v.frame_generation = 0;
+        psx_video_apply_live(&v);
+        g_video_aspect_num = 4; g_video_aspect_den = 3;
+        psx_debug_display_aspect(4, 3, 0);
+        g_video_post_aa = 0;  gl_renderer_set_post_aa(0);
+        g_video_bloom = 0.0f; gl_renderer_set_bloom(0.0f);
+        g_video_dithering = 1; gl_renderer_set_dithering(1);
+        g_video_texture_lod = 0; g_video_aniso = 1;
+        gl_renderer_set_texture_lod(0, 1);
+        g_video_fmv_chroma = 0; gl_renderer_set_fmv_chroma_smoothing(0);
+        g_video_accurate_blending = 1; gl_renderer_set_accurate_blending(1);
+        host_osd_push("Video settings restored to defaults", 1600);
+        shortcut_build_rows(PSM_PAGE_VIDEO);
+        break;
+    }
     case PSM_ACT_C_P1_DEVICE: shortcut_cycle_device(0); shortcut_build_rows(PSM_PAGE_CONTROLLER); break;
     case PSM_ACT_C_P2_DEVICE: shortcut_cycle_device(1); shortcut_build_rows(PSM_PAGE_CONTROLLER); break;
     case PSM_ACT_C_P1_MODE:
