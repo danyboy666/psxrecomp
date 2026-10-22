@@ -10,14 +10,14 @@ extern "C" {
 /* In-game shortcut menu (host-drawn, full-screen, composited like the
  * save-state browser).
  *
- * The module is a generic list renderer: the host (main.cpp) owns the page
- * graph and builds the rows for the current page (labels + values + action
- * ids) so all the runtime APIs live in one place. The module tracks the
- * selection within the current page and draws it. */
+ * The module is a generic list renderer styled after danyboy666/Modern-UI:
+ * a left navigation sidebar (categories) plus a content panel whose rows the
+ * host builds for the current page. The host owns the page graph and actions;
+ * the module tracks the selection and draws. */
 
 /* Pages (host-defined ids; the module only stores one). */
 enum {
-    PSM_PAGE_ROOT = 0,
+    PSM_PAGE_ROOT = 0,      /* unused in the sidebar layout */
     PSM_PAGE_GAME,
     PSM_PAGE_MEMCARDS,
     PSM_PAGE_VIDEO,
@@ -25,8 +25,6 @@ enum {
     PSM_PAGE_KEYS,
     PSM_PAGE_PADKEYS
 };
-
-#define PSM_MAX_ROWS 24
 
 /* Actions. PSM_ACT_NONE marks a non-selectable info row. */
 enum {
@@ -82,6 +80,8 @@ enum {
     PSM_ACT_C_RESET_PAD
 };
 
+#define PSM_MAX_ROWS 24
+
 typedef struct {
     const char *label;   /* row text (not owned; must outlive the frame) */
     const char *value;   /* right-aligned value, or NULL */
@@ -105,6 +105,12 @@ void psx_shortcut_menu_set_rows(const PsmRow *rows, int count);
 void psx_shortcut_menu_set_capturing(const char *prompt);
 const char *psx_shortcut_menu_capturing(void);
 void psx_shortcut_menu_set_hint(const char *hint);
+/* Sidebar game badge (two short lines) and content-header tag. */
+void psx_shortcut_menu_set_game_badge(const char *name, const char *sub);
+void psx_shortcut_menu_set_page_tag(const char *tag);
+/* Active sidebar category derived from the current page: 0 game, 1 video,
+ * 2 controller. */
+int  psx_shortcut_menu_category(void);
 void psx_shortcut_menu_refresh(void);
 
 int  psx_shortcut_menu_needs_present(void);

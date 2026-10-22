@@ -1,9 +1,9 @@
-/* psx_shortcut_menu.c - in-game shortcut menu (generic list renderer).
+/* psx_shortcut_menu.c - in-game shortcut menu (Modern-UI styled).
  *
- * The host owns the page graph and builds the rows for the current page; this
- * module stores the selection and draws a centred, category-style list with a
- * title bar, value column and footer. Rendering mirrors psx_savestate_menu.c
- * so it composites through the same full-screen host-overlay slot.
+ * Layout mirrors danyboy666/Modern-UI: a left navigation sidebar with the
+ * game badge and category tabs, and a content panel whose rows the host
+ * builds. Colours are that project's Material-3 dark palette (slate
+ * surfaces, cyan primary, purple secondary, teal status).
  */
 
 #include "psx_shortcut_menu.h"
@@ -13,7 +13,6 @@
 
 #define PSM_W 640
 #define PSM_H 480
-#define PSM_MAX_ROWS 16
 #define PSM_TITLE_MAX 64
 
 /* Public-domain 8x8 ASCII 32..90 subset from font8x8_basic. */
@@ -50,6 +49,23 @@ static const uint8_t FONT8[59][8] = {
     {0x7F,0x63,0x31,0x18,0x4C,0x66,0x7F,0x00},
 };
 
+/* Modern-UI palette (Material-3 dark). */
+#define PSM_C_BG_TOP    0xFF0F131Cu
+#define PSM_C_BG_BOT    0xFF0A0E17u
+#define PSM_C_SIDEBAR   0xEE0A0E17u
+#define PSM_C_CARD      0xE8181B25u
+#define PSM_C_CARD_HI   0xF01C1F29u
+#define PSM_C_BORDER    0xB03B494Bu
+#define PSM_C_PRIMARY   0xFF00F0FFu   /* cyan */
+#define PSM_C_PRIMARY_D 0xFF00363Au
+#define PSM_C_SECOND    0xFFD0BCFFu   /* purple */
+#define PSM_C_TERTIARY  0xFF65F2B5u   /* teal */
+#define PSM_C_TEXT      0xFFDFE2EFu
+#define PSM_C_DIM       0xFF849495u
+#define PSM_C_VALUE     0xFFB9CACBu
+#define PSM_C_SEL_FILL  0xF01E2433u
+#define PSM_C_SEL_BORDER 0xFF00F0FFu
+
 static int      s_open;
 static int      s_page;
 static int      s_selected;
@@ -57,12 +73,16 @@ static int      s_dirty = 1;
 static uint32_t s_panel[PSM_W * PSM_H];
 
 static char     s_title[PSM_TITLE_MAX];
+static char     s_tag[48];
+static char     s_badge_name[40];
+static char     s_badge_sub[40];
+static char     s_hint[96];
+static char     s_capturing[96];
 static PsmRow   s_rows[PSM_MAX_ROWS];
 static int      s_row_count;
-static char     s_capturing[96];
-static char     s_hint[96];
 
-static void fill_rect(uint32_t *dst, int x0, int y0, int w, int h, uint32_t col)
+/* ---- primitives ---- */
+static void fill_rect(uint32_t *d, int x0, int y0, int w, int h, uint32_t c)
 {
     int x, y;
     if (x0 < 0) { w += x0; x0 = 0; }
@@ -72,19 +92,48 @@ static void fill_rect(uint32_t *dst, int x0, int y0, int w, int h, uint32_t col)
     if (w <= 0 || h <= 0) return;
     for (y = y0; y < y0 + h; y++)
         for (x = x0; x < x0 + w; x++)
-            dst[y * PSM_W + x] = col;
+            d[y * PSM_W + x] = c;
 }
 
-static void stroke_rect(uint32_t *dst, int x, int y, int w, int h, uint32_t col)
+static int isqrt_i(int v) { int r = 0; while ((r + 1) * (r + 1) <= v) r++; return r; }
+
+static void fill_round(uint32_t *d, int x, int y, int w, int h, int r, uint32_t c)
 {
-    fill_rect(dst, x, y, w, 1, col);
-    fill_rect(dst, x, y + h - 1, w, 1, col);
-    fill_rect(dst, x, y, 1, h, col);
-    fill_rect(dst, x + w - 1, y, 1, h, col);
+    int row;
+    if (r < 1) r = 1;
+    if (w <= 0 || h <= 0) return;
+    if (r * 2 > w) r = w / 2;
+    if (r * 2 > h) r = h / 2;
+    for (row = 0; row < h; row++) {
+        int in = 0;
+        if (row < r) { int dy = r - row; in = r - isqrt_i(r * r - dy * dy); }
+        else if (row >= h - r) { int dy = row - (h - r - 1); in = r - isqrt_i(r * r - dy * dy); }
+        fill_rect(d, x + in, y + row, w - 2 * in, 1, c);
+    }
 }
 
-static void draw_char(uint32_t *dst, int x0, int y0, char c,
-                      uint32_t col, int scale)
+static void card(uint32_t *d, int x, int y, int w, int h, int r, uint32_t fill, uint32_t border)
+{
+    fill_round(d, x, y, w, h, r, border);
+    fill_round(d, x + 1, y + 1, w - 2, h - 2, r > 1 ? r - 1 : 1, fill);
+}
+
+static void hline(uint32_t *d, int x, int y, int w, uint32_t c) { fill_rect(d, x, y, w, 1, c); }
+
+static void vgrad(uint32_t *d, int x, int y, int w, int h, uint32_t top, uint32_t bot)
+{
+    int row;
+    for (row = 0; row < h; row++) {
+        int t = row * 255 / (h > 1 ? h - 1 : 1);
+        unsigned a = ((top >> 24) * (255 - t) + (bot >> 24) * t) / 255;
+        unsigned r = (((top >> 16) & 0xFF) * (255 - t) + ((bot >> 16) & 0xFF) * t) / 255;
+        unsigned g = (((top >> 8) & 0xFF) * (255 - t) + ((bot >> 8) & 0xFF) * t) / 255;
+        unsigned b = ((top & 0xFF) * (255 - t) + (bot & 0xFF) * t) / 255;
+        fill_rect(d, x, y + row, w, 1, (a << 24) | (r << 16) | (g << 8) | b);
+    }
+}
+
+static void draw_char(uint32_t *d, int x0, int y0, char c, uint32_t col, int sc)
 {
     int x, y, sx, sy;
     const uint8_t *g;
@@ -95,196 +144,61 @@ static void draw_char(uint32_t *dst, int x0, int y0, char c,
         uint8_t row = g[y];
         for (x = 0; x < 8; x++) {
             if ((row & (1u << x)) == 0) continue;
-            for (sy = 0; sy < scale; sy++)
-                for (sx = 0; sx < scale; sx++) {
-                    int dx = x0 + x * scale + sx;
-                    int dy = y0 + y * scale + sy;
+            for (sy = 0; sy < sc; sy++)
+                for (sx = 0; sx < sc; sx++) {
+                    int dx = x0 + x * sc + sx, dy = y0 + y * sc + sy;
                     if ((unsigned)dx < PSM_W && (unsigned)dy < PSM_H)
-                        dst[dy * PSM_W + dx] = col;
+                        d[dy * PSM_W + dx] = col;
                 }
         }
     }
 }
 
-static void draw_text(uint32_t *dst, int x, int y, const char *s,
-                      uint32_t col, int scale)
+static void draw_text(uint32_t *d, int x, int y, const char *s, uint32_t col, int sc)
 {
     if (!s) return;
-    while (*s) {
-        draw_char(dst, x, y, *s++, col, scale);
-        x += 8 * scale;
+    while (*s) { draw_char(d, x, y, *s++, col, sc); x += 8 * sc; }
+}
+
+static int text_w(const char *s, int sc) { return s ? (int)strlen(s) * 8 * sc : 0; }
+
+/* Draw at most `maxw` pixels of text (no spill into the content panel). */
+static void draw_text_clip(uint32_t *d, int x, int y, const char *s,
+                           uint32_t col, int sc, int maxw)
+{
+    int used = 0;
+    if (!s) return;
+    while (*s && used + 8 * sc <= maxw) {
+        draw_char(d, x + used, y, *s++, col, sc);
+        used += 8 * sc;
     }
 }
 
-/* Lay the rows out to always fit the panel: the row height shrinks as the
- * page grows (so long pages like VIDEO never lose their bottom rows), and is
- * capped at 40 for short pages. */
-#define PSM_AREA_TOP 84
-#define PSM_AREA_BOTTOM 428
-
-static void choose_layout(int *out_row_h, int *out_gap)
+/* ---- state ---- */
+int psx_shortcut_menu_category(void)
 {
-    int n = s_row_count > 0 ? s_row_count : 1;
-    int avail = PSM_AREA_BOTTOM - PSM_AREA_TOP;
-    int gap = (n > 10) ? 2 : (n > 6 ? 4 : 6);
-    int h = (avail - (n - 1) * gap) / n;
-    if (h > 40) h = 40;
-    if (h < 12) h = 12;   /* pathological page: drop the gap instead */
-    *out_row_h = h;
-    *out_gap = gap;
-}
-
-/* ---- glass-purple chrome helpers ---- */
-static int psm_isqrt(int v)
-{
-    int r = 0;
-    while ((r + 1) * (r + 1) <= v) r++;
-    return r;
-}
-
-static void fill_round_rect(uint32_t *dst, int x, int y, int w, int h, int r, uint32_t col)
-{
-    int row;
-    if (r < 1) r = 1;
-    if (w <= 0 || h <= 0) return;
-    if (r * 2 > w) r = w / 2;
-    if (r * 2 > h) r = h / 2;
-    for (row = 0; row < h; row++) {
-        int inset = 0;
-        if (row < r) {
-            int dy = r - row;
-            inset = r - psm_isqrt(r * r - dy * dy);
-        } else if (row >= h - r) {
-            int dy = row - (h - r - 1);
-            inset = r - psm_isqrt(r * r - dy * dy);
-        }
-        fill_rect(dst, x + inset, y + row, w - 2 * inset, 1, col);
+    switch (s_page) {
+    case PSM_PAGE_VIDEO: return 1;
+    case PSM_PAGE_CONTROLLER: case PSM_PAGE_KEYS: case PSM_PAGE_PADKEYS: return 2;
+    default: return 0;
     }
-}
-
-static void glass_panel(uint32_t *dst, int x, int y, int w, int h, int r,
-                        uint32_t fill, uint32_t border)
-{
-    fill_round_rect(dst, x, y, w, h, r, border);
-    fill_round_rect(dst, x + 1, y + 1, w - 2, h - 2, r > 1 ? r - 1 : 1, fill);
-}
-
-/* Vertical gradient (top colour to bottom colour). */
-static void vgrad(uint32_t *dst, int x, int y, int w, int h, uint32_t top, uint32_t bot)
-{
-    int row;
-    for (row = 0; row < h; row++) {
-        unsigned t = (unsigned)(row * 255 / (h > 1 ? h - 1 : 1));
-        unsigned a = ((top >> 24) * (255 - t) + (bot >> 24) * t) / 255;
-        unsigned r = (((top >> 16) & 0xFF) * (255 - t) + ((bot >> 16) & 0xFF) * t) / 255;
-        unsigned g = (((top >> 8) & 0xFF) * (255 - t) + ((bot >> 8) & 0xFF) * t) / 255;
-        unsigned b = ((top & 0xFF) * (255 - t) + (bot & 0xFF) * t) / 255;
-        fill_rect(dst, x, y + row, w, 1, (a << 24) | (r << 16) | (g << 8) | b);
-    }
-}
-
-/* Palette from danyboy666/Modern-UI (Material-3 dark): slate surfaces,
- * purple secondary container, cyan primary accents. */
-#define PSM_C_BG_TOP    0xE80F131Cu
-#define PSM_C_BG_BOT    0xE80A0E17u
-#define PSM_C_GLASS     0xC8181B25u
-#define PSM_C_GLASS_HI  0xD01C1F29u
-#define PSM_C_ROW       0xC8181B25u
-#define PSM_C_ROW_SEL   0xD8571BC1u
-#define PSM_C_BORDER    0xB03B494Bu
-#define PSM_C_BORDER_SEL 0xFFD0BCFFu
-#define PSM_C_ACCENT    0xFF00F0FFu
-#define PSM_C_TITLE     0xFFDFE2EFu
-#define PSM_C_TEXT      0xFFDFE2EFu
-#define PSM_C_DIM       0xFF849495u
-#define PSM_C_VALUE     0xFFB9CACBu
-#define PSM_C_VALUE_SEL 0xFF7DF4FFu
-
-static void rasterize_panel(void)
-{
-    int i, row_h, gap;
-    int block, y0;
-
-    choose_layout(&row_h, &gap);
-    block = s_row_count * (row_h + gap) - gap;
-    y0 = PSM_AREA_TOP + (PSM_AREA_BOTTOM - PSM_AREA_TOP - block) / 2;
-    if (y0 < 76) y0 = 76;
-
-    /* Deep-purple glass backdrop. */
-    vgrad(s_panel, 0, 0, PSM_W, PSM_H, PSM_C_BG_TOP, PSM_C_BG_BOT);
-
-    /* Header glass bar + accent underline. */
-    glass_panel(s_panel, 20, 12, PSM_W - 40, 54, 12, PSM_C_GLASS_HI, PSM_C_BORDER);
-    vgrad(s_panel, 21, 13, PSM_W - 42, 2, 0xFF00F0FFu, 0x0000F0FFu);
-    draw_text(s_panel, 40, 28, s_title[0] ? s_title : "DW7 MENU", PSM_C_TITLE, 2);
-    draw_text(s_panel, PSM_W - 40 - 9 * 8, 40, "F1  TOGGLE", PSM_C_DIM, 1);
-    draw_text(s_panel, 40, 48, "DW7 // SHORTCUTS", PSM_C_DIM, 1);
-    fill_rect(s_panel, 20, 68, PSM_W - 40, 1, 0x803B494Bu);
-
-    for (i = 0; i < s_row_count; i++) {
-        const PsmRow *r = &s_rows[i];
-        int y = y0 + i * (row_h + gap);
-        int sel = (i == s_selected) && r->enabled;
-        uint32_t fg = !r->enabled ? PSM_C_DIM : (sel ? 0xFFF3EEFFu : PSM_C_TEXT);
-        uint32_t fill = sel ? PSM_C_ROW_SEL : PSM_C_ROW;
-        uint32_t border = sel ? PSM_C_BORDER_SEL : PSM_C_BORDER;
-        int rr = (row_h >= 28) ? 8 : 5;
-
-        if (sel) {
-            /* Soft glow: a slightly larger translucent card behind the row. */
-            fill_round_rect(s_panel, 54, y - 1, 532, row_h + 2, rr + 2, 0x4000F0FFu);
-        }
-        glass_panel(s_panel, 60, y, 520, row_h, rr, fill, border);
-        if (sel) {
-            fill_round_rect(s_panel, 64, y + 4, 4, row_h - 8, 2, PSM_C_ACCENT);
-            draw_text(s_panel, 74, y + (row_h - 8) / 2, ">", PSM_C_ACCENT, 1);
-            fg = 0xFFF3EEFFu;
-        }
-        draw_text(s_panel, sel ? 92 : 84, y + (row_h - 8) / 2, r->label, fg, 1);
-        if (r->value && r->value[0]) {
-            int vw = (int)strlen(r->value) * 8;
-            draw_text(s_panel, 60 + 520 - 16 - vw, y + (row_h - 8) / 2, r->value,
-                      sel ? PSM_C_VALUE_SEL : PSM_C_VALUE, 1);
-        }
-    }
-
-    /* Footer glass bar. */
-    glass_panel(s_panel, 20, PSM_H - 52, PSM_W - 40, 36, 12, PSM_C_GLASS, PSM_C_BORDER);
-    draw_text(s_panel, 40, PSM_H - 38,
-              s_hint[0] ? s_hint
-                        : "UP/DOWN MOVE   ENTER/X SELECT   ESC/B BACK",
-              PSM_C_DIM, 1);
-
-    if (s_capturing[0]) {
-        glass_panel(s_panel, 110, 190, 420, 96, 16, PSM_C_GLASS_HI, PSM_C_BORDER_SEL);
-        fill_rect(s_panel, 110, 190, 420, 3, PSM_C_ACCENT);
-        draw_text(s_panel, 132, 214, s_capturing, PSM_C_TITLE, 1);
-        draw_text(s_panel, 132, 240, "PRESS A KEY OR BUTTON (ESC CANCEL)", PSM_C_VALUE, 1);
-    }
-    s_dirty = 0;
 }
 
 void psx_shortcut_menu_set_open(int open)
 {
-    if (s_open != (open ? 1 : 0)) {
-        s_open = open ? 1 : 0;
-        s_dirty = 1;
-    }
+    if (s_open != (open ? 1 : 0)) { s_open = open ? 1 : 0; s_dirty = 1; }
 }
-
 int  psx_shortcut_menu_is_open(void) { return s_open; }
-int  psx_shortcut_menu_page(void)    { return s_page; }
-int  psx_shortcut_menu_selected(void){ return s_selected; }
-int  psx_shortcut_menu_count(void)   { return s_row_count; }
+int  psx_shortcut_menu_page(void) { return s_page; }
+int  psx_shortcut_menu_selected(void) { return s_selected; }
+int  psx_shortcut_menu_count(void) { return s_row_count; }
 
 void psx_shortcut_menu_set_page(int page)
 {
     s_page = page;
     s_selected = 0;
     s_dirty = 1;
-    /* Skip a leading info row. */
-    if (s_row_count > 0 && s_rows[0].enabled && s_rows[0].action == PSM_ACT_NONE)
-        s_selected = (s_row_count > 1) ? 1 : 0;
+    if (s_row_count > 0 && !s_rows[0].enabled) s_selected = (s_row_count > 1) ? 1 : 0;
 }
 
 void psx_shortcut_menu_move(int delta)
@@ -300,25 +214,25 @@ void psx_shortcut_menu_move(int delta)
     s_dirty = 1;
 }
 
-int psx_shortcut_menu_action_at(int index)
+int psx_shortcut_menu_action_at(int i)
 {
-    if (index < 0 || index >= s_row_count) return PSM_ACT_NONE;
-    return s_rows[index].enabled ? s_rows[index].action : PSM_ACT_NONE;
+    if (i < 0 || i >= s_row_count) return PSM_ACT_NONE;
+    return s_rows[i].enabled ? s_rows[i].action : PSM_ACT_NONE;
 }
-
 int psx_shortcut_menu_action(void) { return psx_shortcut_menu_action_at(s_selected); }
 
-void psx_shortcut_menu_set_title(const char *title)
+void psx_shortcut_menu_set_title(const char *t)
+{ snprintf(s_title, sizeof(s_title), "%s", t ? t : ""); s_dirty = 1; }
+void psx_shortcut_menu_set_page_tag(const char *t)
+{ snprintf(s_tag, sizeof(s_tag), "%s", t ? t : ""); s_dirty = 1; }
+void psx_shortcut_menu_set_game_badge(const char *n, const char *sub)
 {
-    snprintf(s_title, sizeof(s_title), "%s", title ? title : "");
+    snprintf(s_badge_name, sizeof(s_badge_name), "%s", n ? n : "");
+    snprintf(s_badge_sub, sizeof(s_badge_sub), "%s", sub ? sub : "");
     s_dirty = 1;
 }
-
-void psx_shortcut_menu_set_hint(const char *hint)
-{
-    snprintf(s_hint, sizeof(s_hint), "%s", hint ? hint : "");
-    s_dirty = 1;
-}
+void psx_shortcut_menu_set_hint(const char *h)
+{ snprintf(s_hint, sizeof(s_hint), "%s", h ? h : ""); s_dirty = 1; }
 
 void psx_shortcut_menu_set_rows(const PsmRow *rows, int count)
 {
@@ -331,17 +245,145 @@ void psx_shortcut_menu_set_rows(const PsmRow *rows, int count)
     s_dirty = 1;
 }
 
-void psx_shortcut_menu_set_capturing(const char *prompt)
+void psx_shortcut_menu_set_capturing(const char *p)
+{ snprintf(s_capturing, sizeof(s_capturing), "%s", p ? p : ""); s_dirty = 1; }
+const char *psx_shortcut_menu_capturing(void) { return s_capturing[0] ? s_capturing : NULL; }
+void psx_shortcut_menu_refresh(void) { s_dirty = 1; }
+int  psx_shortcut_menu_needs_present(void) { return s_open; }
+
+/* ---- rendering ---- */
+#define NAV_X 8
+#define NAV_Y 8
+#define NAV_W 180
+#define NAV_H 464
+#define CONT_X 196
+#define CONT_W 436
+
+static int toggle_style(const char *v)
 {
-    snprintf(s_capturing, sizeof(s_capturing), "%s", prompt ? prompt : "");
-    s_dirty = 1;
+    if (!v) return 0;
+    if (!strcmp(v, "ON") || !strcmp(v, "ANALOG") || !strcmp(v, "BORDERLESS") ||
+        !strcmp(v, "EXCLUSIVE") || !strcmp(v, "KEYBOARD")) return 1;
+    return 0;
 }
 
-const char *psx_shortcut_menu_capturing(void) { return s_capturing[0] ? s_capturing : NULL; }
+static void draw_nav_item(uint32_t *d, int y, const char *label, char icon,
+                          int active, uint32_t accent)
+{
+    int h = 34;
+    if (active) {
+        fill_round(d, NAV_X + 8, y, NAV_W - 16, h, 8, accent);
+        fill_rect(d, NAV_X + 12, y + 8, 3, h - 16, PSM_C_PRIMARY_D);
+        fill_round(d, NAV_X + 20, y + 8, 18, 18, 4, PSM_C_PRIMARY_D);
+        draw_char(d, NAV_X + 26, y + 12, icon, accent, 1);
+        draw_text(d, NAV_X + 44, y + 13, label, PSM_C_PRIMARY_D, 1);
+    } else {
+        fill_round(d, NAV_X + 8, y, NAV_W - 16, h, 8, 0x30181B25u);
+        fill_round(d, NAV_X + 20, y + 8, 18, 18, 4, (accent & 0x00FFFFFFu) | 0x40000000u);
+        draw_char(d, NAV_X + 26, y + 12, icon, accent, 1);
+        draw_text(d, NAV_X + 44, y + 13, label, PSM_C_VALUE, 1);
+    }
+}
 
-void psx_shortcut_menu_refresh(void) { s_dirty = 1; }
+static void rasterize_panel(void)
+{
+    int i, cat = psx_shortcut_menu_category();
+    int row_h, gap, block, y0;
+    int area_top = 62, area_bottom = 438;
+    int n = s_row_count > 0 ? s_row_count : 1;
 
-int psx_shortcut_menu_needs_present(void) { return s_open; }
+    vgrad(s_panel, 0, 0, PSM_W, PSM_H, PSM_C_BG_TOP, PSM_C_BG_BOT);
+
+    /* ---- sidebar ---- */
+    card(s_panel, NAV_X, NAV_Y, NAV_W, NAV_H, 12, PSM_C_SIDEBAR, PSM_C_BORDER);
+
+    /* game badge */
+    card(s_panel, NAV_X + 8, NAV_Y + 8, NAV_W - 16, 46, 8, PSM_C_CARD, PSM_C_BORDER);
+    fill_round(s_panel, NAV_X + 14, NAV_Y + 14, 32, 32, 7, 0x3300F0FFu);
+    /* disc glyph */
+    fill_round(s_panel, NAV_X + 22, NAV_Y + 22, 16, 16, 8, PSM_C_PRIMARY);
+    fill_round(s_panel, NAV_X + 26, NAV_Y + 26, 8, 8, 4, 0xFF0A0E17u);
+    draw_text_clip(s_panel, NAV_X + 48, NAV_Y + 18,
+                   s_badge_name[0] ? s_badge_name : "DW7", PSM_C_TEXT, 1,
+                   NAV_W - 16 - 48 + 8);
+    draw_text_clip(s_panel, NAV_X + 48, NAV_Y + 34,
+                   s_badge_sub[0] ? s_badge_sub : "PSX", PSM_C_TERTIARY, 1,
+                   NAV_W - 16 - 48 + 8);
+
+    draw_text(s_panel, NAV_X + 14, NAV_Y + 66, "SHORTCUTS", PSM_C_DIM, 1);
+
+    draw_nav_item(s_panel, NAV_Y + 82, "GAME & SAVES", 'G', cat == 0, PSM_C_PRIMARY);
+    draw_nav_item(s_panel, NAV_Y + 122, "VIDEO", 'V', cat == 1, PSM_C_PRIMARY);
+    draw_nav_item(s_panel, NAV_Y + 162, "CONTROLLER", 'C', cat == 2, PSM_C_SECOND);
+
+    hline(s_panel, NAV_X + 12, NAV_Y + 214, NAV_W - 24, 0x603B494Bu);
+    draw_text(s_panel, NAV_X + 14, NAV_Y + 224, "QUICK KEYS", PSM_C_DIM, 1);
+    draw_text(s_panel, NAV_X + 14, NAV_Y + 242, "F1  MENU", PSM_C_VALUE, 1);
+    draw_text(s_panel, NAV_X + 14, NAV_Y + 258, "F7  SAVE STATES", PSM_C_VALUE, 1);
+    draw_text(s_panel, NAV_X + 14, NAV_Y + 274, "F6  SCANLINES", PSM_C_VALUE, 1);
+    draw_text(s_panel, NAV_X + 14, NAV_Y + 290, "F9  FAST FWD", PSM_C_VALUE, 1);
+
+    draw_text(s_panel, NAV_X + 14, NAV_Y + NAV_H - 26, "F1 CLOSE", PSM_C_DIM, 1);
+
+    /* ---- content header ---- */
+    card(s_panel, CONT_X, NAV_Y, CONT_W, 46, 10, PSM_C_CARD, PSM_C_BORDER);
+    draw_text(s_panel, CONT_X + 14, NAV_Y + 14, s_title[0] ? s_title : "MENU", PSM_C_TEXT, 2);
+    if (s_tag[0])
+        draw_text(s_panel, CONT_X + CONT_W - 14 - text_w(s_tag, 1), NAV_Y + 18, s_tag,
+                  cat == 2 ? PSM_C_SECOND : PSM_C_PRIMARY, 1);
+    hline(s_panel, CONT_X + 12, NAV_Y + 40, CONT_W - 24, 0x403B494Bu);
+
+    /* ---- rows ---- */
+    gap = (n > 10) ? 2 : 4;
+    row_h = (area_bottom - area_top - (n - 1) * gap) / n;
+    if (row_h > 38) row_h = 38;
+    if (row_h < 12) row_h = 12;
+    block = n * (row_h + gap) - gap;
+    y0 = area_top + (area_bottom - area_top - block) / 2;
+    if (y0 < area_top) y0 = area_top;
+
+    for (i = 0; i < s_row_count; i++) {
+        const PsmRow *r = &s_rows[i];
+        int y = y0 + i * (row_h + gap);
+        int sel = (i == s_selected) && r->enabled;
+        uint32_t fg = !r->enabled ? PSM_C_DIM : PSM_C_TEXT;
+        int rr = (row_h >= 26) ? 8 : 5;
+
+        card(s_panel, CONT_X, y, CONT_W, row_h, rr,
+             sel ? PSM_C_SEL_FILL : PSM_C_CARD,
+             sel ? PSM_C_SEL_BORDER : PSM_C_BORDER);
+        if (sel) fill_round(s_panel, CONT_X + 4, y + 4, 3, row_h - 8, 2, PSM_C_PRIMARY);
+        draw_text(s_panel, CONT_X + (sel ? 16 : 14), y + (row_h - 8) / 2, r->label, fg, 1);
+
+        if (r->value && r->value[0]) {
+            int vw = text_w(r->value, 1);
+            int px = CONT_X + CONT_W - 12 - vw - 8;
+            int tcol = PSM_C_VALUE;
+            if (sel) tcol = PSM_C_PRIMARY;
+            if (toggle_style(r->value)) tcol = sel ? PSM_C_TERTIARY : 0xFF9BE7C4u;
+            else if (!strcmp(r->value, "OFF")) tcol = PSM_C_DIM;
+            /* value pill */
+            if (row_h >= 22) {
+                fill_round(s_panel, px - 4, y + (row_h - 14) / 2, vw + 12, 14, 6, 0x401C1F29u);
+            }
+            draw_text(s_panel, px + 2, y + (row_h - 8) / 2, r->value, tcol, 1);
+        }
+    }
+
+    /* ---- footer hint ---- */
+    if (s_hint[0])
+        draw_text(s_panel, CONT_X + 2, 448, s_hint, PSM_C_DIM, 1);
+
+    /* ---- capture dialog ---- */
+    if (s_capturing[0]) {
+        card(s_panel, 140, 190, 360, 92, 14, PSM_C_CARD_HI, PSM_C_SEL_BORDER);
+        fill_rect(s_panel, 140, 190, 360, 3, PSM_C_PRIMARY);
+        draw_text(s_panel, 160, 212, s_capturing, PSM_C_TEXT, 1);
+        draw_text(s_panel, 160, 236, "PRESS A KEY OR BUTTON", PSM_C_DIM, 1);
+        draw_text(s_panel, 160, 254, "ESC CANCELS", PSM_C_DIM, 1);
+    }
+    s_dirty = 0;
+}
 
 int psx_shortcut_menu_overlay_image(const uint32_t **pixels, int *w, int *h)
 {
@@ -351,8 +393,7 @@ int psx_shortcut_menu_overlay_image(const uint32_t **pixels, int *w, int *h)
         if (h) *h = 0;
         return 0;
     }
-    if (s_dirty)
-        rasterize_panel();
+    if (s_dirty) rasterize_panel();
     if (pixels) *pixels = s_panel;
     if (w) *w = PSM_W;
     if (h) *h = PSM_H;

@@ -8690,8 +8690,10 @@ static void shortcut_build_rows(int page)
             else        std::snprintf(discval, sizeof(discval), "SINGLE DISC");
             rows[n++] = { "CHANGE DISC", discval, PSM_ACT_DISC, dc > 1 };
         }
-        rows[n++] = { "BACK", NULL, PSM_ACT_BACK, 1 };
-        psx_shortcut_menu_set_hint("ENTER/X SELECT   ESC/B BACK");
+        rows[n++] = { "QUIT TO DESKTOP", NULL, PSM_ACT_QUIT, 1 };
+        rows[n++] = { "RESUME GAME", NULL, PSM_ACT_BACK, 1 };
+        psx_shortcut_menu_set_page_tag("60 FPS");
+        psx_shortcut_menu_set_hint("ENTER/X SELECT   LEFT/RIGHT SECTION   ESC RESUME");
         break;
 
     case PSM_PAGE_MEMCARDS: {
@@ -8699,6 +8701,7 @@ static void shortcut_build_rows(int page)
         (void)memcard_debug_info(0, &p0, NULL, NULL, NULL);
         (void)memcard_debug_info(1, &p1, NULL, NULL, NULL);
         psx_shortcut_menu_set_title("MEMORY CARDS");
+        psx_shortcut_menu_set_page_tag("SLOT 1/2");
         rows[n++] = { "CARD 1 (SLOT 1)", p0 ? p0 : "", PSM_ACT_NONE, 0 };
         rows[n++] = { "CARD 2 (SLOT 2)", p1 ? p1 : "", PSM_ACT_NONE, 0 };
         rows[n++] = { "FORMAT CARD 1", NULL, PSM_ACT_MC_FORMAT1, 1 };
@@ -8716,6 +8719,7 @@ static void shortcut_build_rows(int page)
         static char vA[32], vB[32], vC[64], vD[32];
         shortcut_video_read(&v);
         psx_shortcut_menu_set_title("VIDEO");
+        psx_shortcut_menu_set_page_tag("OPENGL");
         std::snprintf(vA, sizeof(vA), "%d:%d", v.aspect_w, v.aspect_h);
         std::snprintf(vB, sizeof(vB), "%s", shortcut_ir_label(v.internal_res));
         std::snprintf(vC, sizeof(vC), "%s", shortcut_texfilter_label(v.texfilter));
@@ -8743,8 +8747,8 @@ static void shortcut_build_rows(int page)
         rows[n++] = { "ANISOTROPIC", (v.aniso >= 16 ? "16x" : v.aniso >= 8 ? "8x" : v.aniso >= 4 ? "4x" : "1x"), PSM_ACT_V_ANISO, 1 };
         rows[n++] = { "ACCURATE BLENDING", onoff(v.accurate), PSM_ACT_V_ACCURATE, 1 };
         rows[n++] = { "RESTORE DEFAULT SETTINGS", NULL, PSM_ACT_V_RESTORE, 1 };
-        rows[n++] = { "BACK", NULL, PSM_ACT_BACK, 1 };
-        psx_shortcut_menu_set_hint("ENTER/X TOGGLE   ESC/B BACK");
+        rows[n++] = { "RESUME GAME", NULL, PSM_ACT_BACK, 1 };
+        psx_shortcut_menu_set_hint("ENTER/X TOGGLE   LEFT/RIGHT SECTION   ESC RESUME");
         break;
     }
 
@@ -8752,6 +8756,7 @@ static void shortcut_build_rows(int page)
         const char *m1 = (g_players[0].mode == PSXRecompV4::PAD_MODE_ANALOG) ? "ANALOG" : "DIGITAL";
         const char *m2 = (g_players[1].mode == PSXRecompV4::PAD_MODE_ANALOG) ? "ANALOG" : "DIGITAL";
         psx_shortcut_menu_set_title("CONTROLLER");
+        psx_shortcut_menu_set_page_tag("ANALOG");
         rows[n++] = { "PLAYER 1 DEVICE", shortcut_player_name(0), PSM_ACT_C_P1_DEVICE, 1 };
         rows[n++] = { "PLAYER 2 DEVICE", shortcut_player_name(1), PSM_ACT_C_P2_DEVICE, 1 };
         rows[n++] = { "PLAYER 1 PAD MODE", m1, PSM_ACT_C_P1_MODE, 1 };
@@ -8760,8 +8765,8 @@ static void shortcut_build_rows(int page)
         rows[n++] = { "RESET P1 KEYBOARD", NULL, PSM_ACT_C_RESET_KB, 1 };
         rows[n++] = { "REMAP P1 GAMEPAD...", NULL, PSM_ACT_C_REMAP_PAD, 1 };
         rows[n++] = { "RESET P1 GAMEPAD", NULL, PSM_ACT_C_RESET_PAD, 1 };
-        rows[n++] = { "BACK", NULL, PSM_ACT_BACK, 1 };
-        psx_shortcut_menu_set_hint("ENTER/X CYCLE/SELECT   ESC/B BACK");
+        rows[n++] = { "RESUME GAME", NULL, PSM_ACT_BACK, 1 };
+        psx_shortcut_menu_set_hint("ENTER/X CYCLE   LEFT/RIGHT SECTION   ESC RESUME");
         break;
     }
 
@@ -8772,7 +8777,8 @@ static void shortcut_build_rows(int page)
         };
         static char pvals[16][48];
         const ControllerMap& cm = controller_map_for(g_players[0]);
-        psx_shortcut_menu_set_title("REMAP GAMEPAD  P1");
+        psx_shortcut_menu_set_title("REMAP GAMEPAD");
+        psx_shortcut_menu_set_page_tag("P1");
         for (int i = 0; i < 16; i++) {
             std::string v = controller_sources_name(cm[i].sources);
             std::snprintf(pvals[i], sizeof(pvals[i]), "%s", v.c_str());
@@ -8789,7 +8795,8 @@ static void shortcut_build_rows(int page)
     case PSM_PAGE_KEYS: {
         int bc = psx_keybinds_button_count();
         static char vals[PSM_MAX_ROWS][24];
-        psx_shortcut_menu_set_title("REMAP KEYBOARD  P1");
+        psx_shortcut_menu_set_title("REMAP KEYBOARD");
+        psx_shortcut_menu_set_page_tag("P1");
         for (int i = 0; i < bc && n < PSM_MAX_ROWS - 1; i++) {
             SDL_Scancode sc = psx_keybinds_get_button(1, i);
             const char *kn = sc ? SDL_GetScancodeName(sc) : "-";
@@ -9159,8 +9166,9 @@ static void shortcut_menu_toggle(SDL_Keycode opened_by_key)
     shortcut_menu_open = 1;
     shortcut_menu_ignore_toggle_release = 1;
     shortcut_menu_open_key = opened_by_key;
-    psx_shortcut_menu_set_page(PSM_PAGE_ROOT);
-    shortcut_build_rows(PSM_PAGE_ROOT);
+    psx_shortcut_menu_set_game_badge("DRAGON WARRIOR VII", "SLUS-01206");
+    psx_shortcut_menu_set_page(PSM_PAGE_GAME);
+    shortcut_build_rows(PSM_PAGE_GAME);
     psx_shortcut_menu_set_open(1);
 }
 
@@ -9169,12 +9177,22 @@ static void shortcut_menu_toggle(SDL_Keycode opened_by_key)
 static void shortcut_menu_back(void)
 {
     int page = psx_shortcut_menu_page();
-    int target = PSM_PAGE_ROOT;
+    int target = -1;
     if (page == PSM_PAGE_KEYS || page == PSM_PAGE_PADKEYS) target = PSM_PAGE_CONTROLLER;
     else if (page == PSM_PAGE_MEMCARDS) target = PSM_PAGE_GAME;
-    if (page == PSM_PAGE_ROOT) { shortcut_menu_close(); return; }
+    if (target < 0) { shortcut_menu_close(); return; }
     psx_shortcut_menu_set_page(target);
     shortcut_build_rows(target);
+}
+
+/* Sidebar category switching: 0 game, 1 video, 2 controller. */
+static void shortcut_menu_switch_category(int dir)
+{
+    int cat = psx_shortcut_menu_category();
+    cat = (cat + dir + 3) % 3;
+    int page = (cat == 0) ? PSM_PAGE_GAME : (cat == 1) ? PSM_PAGE_VIDEO : PSM_PAGE_CONTROLLER;
+    psx_shortcut_menu_set_page(page);
+    shortcut_build_rows(page);
 }
 
 static void shortcut_menu_handle_key(SDL_Keycode key, SDL_Scancode scancode,
@@ -9194,9 +9212,13 @@ static void shortcut_menu_handle_key(SDL_Keycode key, SDL_Scancode scancode,
         shortcut_menu_back();
     } else if (host_keymap_match_event(HOST_KEYMAP_SHORTCUT_MENU, (int)key, (int)scancode, mod)) {
         shortcut_menu_close();
-    } else if (key == SDLK_UP || key == SDLK_LEFT) {
+    } else if (key == SDLK_LEFT) {
+        shortcut_menu_switch_category(-1);
+    } else if (key == SDLK_RIGHT) {
+        shortcut_menu_switch_category(+1);
+    } else if (key == SDLK_UP) {
         psx_shortcut_menu_move(-1);
-    } else if (key == SDLK_DOWN || key == SDLK_RIGHT) {
+    } else if (key == SDLK_DOWN) {
         psx_shortcut_menu_move(+1);
     } else if (key == SDLK_RETURN || key == SDLK_SPACE || key == SDLK_KP_ENTER) {
         shortcut_menu_activate();
