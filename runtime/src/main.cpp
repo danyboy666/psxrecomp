@@ -63,6 +63,7 @@ extern "C" uint32_t g_guest_last_store_addr, g_guest_last_store_val;
 #include "gpu_sw_renderer.h"
 #include "gpu_render.h"
 #include "gpu_gl_renderer.h"
+#include "gpu_hd_textures.h"
 #include "render_pass.h"
 /* Declarations only: STB_IMAGE_IMPLEMENTATION lives in psx_window_icon.cpp. */
 #define STBI_NO_STDIO
@@ -8557,6 +8558,8 @@ static int   g_video_hd2d = 0;
 static int   g_hdtex_on = 0, g_hdtex_dump = 0;
 static std::string g_exe_dir_host;
 static std::string g_hd2d_pfx;
+static int hd2d_pack_has_replacements(void);
+static void shortcut_hdtex_set(int on, int dump);
 
 extern "C" int psx_debug_display_aspect(int num, int den, int adaptive);
 static void dynres_setup(void);
@@ -8687,6 +8690,8 @@ static void shortcut_video_extras_apply_gl(void)
         if (!g_hd2d_pfx.empty()) gl_renderer_set_post_shader(g_hd2d_pfx.c_str());
         if (g_hd2d_ini_framegen && g_gl_active)
             gl_renderer_set_frame_generation(1);
+        if (hd2d_pack_has_replacements())
+            shortcut_hdtex_set(1, g_hdtex_dump);
     }
 }
 
@@ -8697,18 +8702,41 @@ static void shortcut_video_extras_load(void)
     shortcut_video_extras_apply_gl();
 }
 
+static std::string hd2d_pack_root(void)
+{
+    std::string dir = g_exe_dir_host.empty() ? std::string(".") : g_exe_dir_host;
+    return dir + "/mods/texture-packs/SLUS-P0120";
+}
+
+static int hd2d_pack_has_replacements(void)
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path dir = fs::path(hd2d_pack_root()) / "replacements";
+    if (!fs::is_directory(dir, ec)) return 0;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_regular_file(ec)) continue;
+        const std::string n = it->path().filename().string();
+        if (n.rfind("texupload-", 0) == 0 || n.rfind("texpage-", 0) == 0) return 1;
+    }
+    return 0;
+}
+
 static void shortcut_hdtex_set(int on, int dump)
 {
     g_hdtex_on = on ? 1 : 0;
     g_hdtex_dump = dump ? 1 : 0;
-    (void)psx_mod_feature_enable("psx.enhancement.hd-textures", "hd-textures", g_hdtex_on);
-    (void)psx_mod_feature_set_option("psx.enhancement.hd-textures", "hd-textures",
-                                     "replacements", g_hdtex_on ? "true" : "false");
-    (void)psx_mod_feature_set_option("psx.enhancement.hd-textures", "hd-textures",
-                                     "dump", g_hdtex_dump ? "true" : "false");
-    host_osd_push(g_hdtex_on ? (g_hdtex_dump ? "HD textures: replacements + dump"
-                                            : "HD textures: on")
-                             : "HD textures: off", 1600);
+    char err[256] = "";
+    const std::string root = hd2d_pack_root();
+    if (!gpu_hd_textures_configure(root.c_str(), g_hdtex_on, g_hdtex_dump,
+                                   err, sizeof(err))) {
+        host_osd_push(err[0] ? err : "HD textures unavailable", 2200);
+    } else {
+        host_osd_push(g_hdtex_on ? (g_hdtex_dump ? "HD textures: replacements + dump"
+                                                 : "HD textures: on")
+                                 : (g_hdtex_dump ? "HD textures: dumping" : "HD textures: off"),
+                      1600);
+    }
 }
 
 static void shortcut_video_apply_hd2d(int on)
@@ -8745,6 +8773,8 @@ static void shortcut_video_apply_hd2d(int on)
     gl_renderer_set_pgxp_seam(1);                              /* fine */
     if (!g_hd2d_pfx.empty()) gl_renderer_set_post_shader(g_hd2d_pfx.c_str());
     g_video_hd2d = 1;
+    /* If the user has authored replacements, show them automatically. */
+    if (hd2d_pack_has_replacements()) shortcut_hdtex_set(1, 0);
     host_osd_push("HD-2D mode: on (restart for upscaling)", 2000);
     shortcut_video_extras_save();
 }
