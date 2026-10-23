@@ -69,6 +69,9 @@ enum {
     PSM_ACT_V_PRESENT_LINEAR,
     PSM_ACT_V_RESTART,
     PSM_ACT_V_RESTORE,
+    PSM_ACT_V_HD2D,
+    PSM_ACT_V_HDTEX,
+    PSM_ACT_V_HDTEX_DUMP,
     /* controller page */
     PSM_ACT_C_P1_DEVICE,
     PSM_ACT_C_P2_DEVICE,

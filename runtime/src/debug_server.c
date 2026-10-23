@@ -10488,7 +10488,7 @@ static void handle_video_info(int id, const char *json)
     extern void psx_dynres_summary(int *enabled, int *level, int *floor_s, int *ceiling);
     int dyn_on = 0, dyn_level = 0, dyn_floor = 0, dyn_ceiling = 0;
     psx_dynres_summary(&dyn_on, &dyn_level, &dyn_floor, &dyn_ceiling);
-    send_fmt("{\"id\":%d,\"ok\":true,\"dynamic\":%d,\"level\":%d,\"floor\":%d,"
+    send_fmt("{\"id\":%d,\"ok\":true,\"post_shader\":%d,\"dynamic\":%d,\"level\":%d,\"floor\":%d,"
              "\"alloc_scale\":%d,\"backend\":\"%s\",\"preset\":%d,"
              "\"reference_lines\":%d,\"requested_scale\":%d,\"effective_scale\":%d,\"texture_filter\":%d,"
              "\"internal_lines\":%u,\"gl\":%d,\"gl_max_dim\":%d,\"gl_max_scale\":%d,"
@@ -10501,7 +10501,7 @@ static void handle_video_info(int id, const char *json)
              "\"hires_window_x\":%d,\"hires_window_w\":%d,\"hires_fbo_w\":%d,"
              "\"hires_fbo_h\":%d,\"hires_window_grows\":%d,\"hires_window_tiles\":%d,"
              "\"hires_window_mib\":%d}",
-             id, dyn_on, dyn_level, dyn_floor, gl ? si.alloc_scale : 0,
+             id, gl_renderer_post_shader_loaded(), dyn_on, dyn_level, dyn_floor, gl ? si.alloc_scale : 0,
              gr_backend() == GR_BACKEND_OPENGL ? "opengl"
                  : gr_backend() == GR_BACKEND_VULKAN ? "vulkan" : "software",
              preset, ref, req, eff, gr_texture_filter(), di.height * (unsigned)(eff > 0 ? eff : 1), gl,
