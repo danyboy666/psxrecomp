@@ -5456,6 +5456,82 @@ static void save_input_ini(void)
     out.flush();
 }
 
+/* ------------------------------------------------------------------ */
+/* Loading / latency tuning (PERFORMANCE page).                         */
+/*                                                                      */
+/* fast_load: host-pacing multiplier while a load is detected. Guest     */
+/*            frames, CD deadlines and IRQs all still happen, so it      */
+/*            cannot desync the game; it just stops idling in wall clock.*/
+/* cd_speed:  divides the emulated sector delay (guest-visible timing;   */
+/*            2x is the safe starting point, 4x can trip timing bugs).   */
+/* idle_skip: verified same-PC interrupt-boundary skip.                  */
+/* Persisted to tuning.ini next to the exe.                              */
+/* ------------------------------------------------------------------ */
+static std::filesystem::path g_tuning_ini_path;
+static int g_perf_fastload = 0;   /* 0 = off, else host-pacing multiplier */
+static int g_perf_cdspeed  = 1;   /* 1 = authentic 1x                       */
+static int g_perf_idleskip = 0;   /* verified idle-loop skip                */
+extern int g_idle_skip_enabled;   /* interrupts.c                           */
+
+static void perf_apply_fastload(int mult) {
+    g_perf_fastload = mult > 0 ? mult : 0;
+    (void)psx_mod_set_load_acceleration((uint32_t)g_perf_fastload, 0u);
+}
+
+static void perf_apply_cdspeed(int divisor) {
+    g_perf_cdspeed = divisor > 0 ? divisor : 1;
+    (void)psx_mod_set_disc_speed((uint32_t)g_perf_cdspeed, 0u);
+    /* g_game_divisor arms the post-BIOS value; the live value is applied by
+     * the menu action once the game is already running. */
+    cdrom_set_game_speed(g_perf_cdspeed);
+}
+
+static void perf_apply_idleskip(int on) {
+    g_perf_idleskip = on ? 1 : 0;
+    g_idle_skip_enabled = g_perf_idleskip;
+}
+
+static void save_tuning_ini(void) {
+    if (g_tuning_ini_path.empty()) return;
+    std::ofstream out(g_tuning_ini_path, std::ios::binary);
+    if (!out) return;
+    out << "; PSXRecomp loading/latency tuning (written by the in-game menu).\n"
+           "[tuning]\n"
+        << "fast_load = " << g_perf_fastload << "\n"
+        << "cd_speed  = " << g_perf_cdspeed  << "\n"
+        << "idle_skip = " << g_perf_idleskip << "\n";
+    out.flush();
+}
+
+static void load_tuning_config(const char* argv0) {
+    namespace fs = std::filesystem;
+    g_tuning_ini_path = exe_dir_from_argv(argv0) / "tuning.ini";
+    int fast = 0, cd = 1, idle = 0;
+    std::error_code ec;
+    if (fs::exists(g_tuning_ini_path, ec)) {
+        std::ifstream in(g_tuning_ini_path);
+        std::string line;
+        while (std::getline(in, line)) {
+            const auto eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::string key = line.substr(0, eq);
+            const auto b = key.find_first_not_of(" \t");
+            const auto e = key.find_last_not_of(" \t");
+            if (b == std::string::npos) continue;
+            key = key.substr(b, e - b + 1);
+            int v = std::atoi(line.c_str() + eq + 1);
+            if (key == "fast_load") fast = v;
+            else if (key == "cd_speed") cd = v;
+            else if (key == "idle_skip") idle = v;
+        }
+    }
+    perf_apply_fastload(fast);
+    perf_apply_cdspeed(cd);
+    perf_apply_idleskip(idle);
+    std::fprintf(stdout, "psxrecomp: tuning fast_load=%d cd_speed=%d idle_skip=%d\n",
+                 g_perf_fastload, g_perf_cdspeed, g_perf_idleskip);
+}
+
 static PsxJogconFfbBackend player_ffb_backend(PlayerInput& p) {
     return psx_jogcon_haptic_backend(&p.ffb_haptic);
 }
@@ -8725,11 +8801,28 @@ static void shortcut_build_rows(int page)
             else        std::snprintf(discval, sizeof(discval), "SINGLE DISC");
             rows[n++] = { "CHANGE DISC", discval, PSM_ACT_DISC, dc > 1 };
         }
+        rows[n++] = { "PERFORMANCE...",      NULL, PSM_ACT_PAGE_PERF, 1 };
         rows[n++] = { "QUIT TO DESKTOP", NULL, PSM_ACT_QUIT, 1 };
         rows[n++] = { "RESUME GAME", NULL, PSM_ACT_BACK, 1 };
         psx_shortcut_menu_set_page_tag("60 FPS");
         psx_shortcut_menu_set_hint("ENTER/X SELECT   LEFT/RIGHT SECTION   ESC RESUME");
         break;
+
+    case PSM_PAGE_PERF: {
+        static char flval[24], cdval[24], isval[16];
+        if (g_perf_fastload <= 0) std::snprintf(flval, sizeof(flval), "OFF");
+        else                      std::snprintf(flval, sizeof(flval), "HOST %dx", g_perf_fastload);
+        std::snprintf(cdval, sizeof(cdval), "%dx", g_perf_cdspeed);
+        std::snprintf(isval, sizeof(isval), "%s", g_perf_idleskip ? "ON" : "OFF");
+        psx_shortcut_menu_set_title("PERFORMANCE");
+        rows[n++] = { "FAST LOAD (HOST PACING)", flval, PSM_ACT_P_FASTLOAD, 1 };
+        rows[n++] = { "CD DRIVE SPEED",          cdval, PSM_ACT_P_CDSPEED, 1 };
+        rows[n++] = { "IDLE-LOOP SKIP",          isval, PSM_ACT_P_IDLESKIP, 1 };
+        rows[n++] = { "BACK",                    NULL,  PSM_ACT_BACK, 1 };
+        psx_shortcut_menu_set_page_tag("PERF");
+        psx_shortcut_menu_set_hint("ENTER/X CYCLE   ESC BACK   FAST LOAD IS SAFE");
+        break;
+    }
 
     case PSM_PAGE_MEMCARDS: {
         const char *p0 = NULL, *p1 = NULL;
@@ -8978,6 +9071,36 @@ static void shortcut_menu_activate(void)
     case PSM_ACT_PAGE_GAME:       psx_shortcut_menu_set_page(PSM_PAGE_GAME);       shortcut_build_rows(PSM_PAGE_GAME); break;
     case PSM_ACT_PAGE_VIDEO:      psx_shortcut_menu_set_page(PSM_PAGE_VIDEO);      shortcut_build_rows(PSM_PAGE_VIDEO); break;
     case PSM_ACT_PAGE_CONTROLLER: psx_shortcut_menu_set_page(PSM_PAGE_CONTROLLER); shortcut_build_rows(PSM_PAGE_CONTROLLER); break;
+    case PSM_ACT_PAGE_PERF:       psx_shortcut_menu_set_page(PSM_PAGE_PERF);       shortcut_build_rows(PSM_PAGE_PERF); break;
+    case PSM_ACT_P_FASTLOAD: {
+        static const int steps[] = { 0, 2, 4, 8 };
+        int cur = 0;
+        for (int i = 0; i < 4; i++) if (steps[i] == g_perf_fastload) cur = i;
+        int next = steps[(cur + 1) % 4];
+        perf_apply_fastload(next);
+        save_tuning_ini();
+        host_osd_push(next ? "Fast loading on" : "Fast loading off", 1200);
+        shortcut_build_rows(PSM_PAGE_PERF);
+        break;
+    }
+    case PSM_ACT_P_CDSPEED: {
+        static const int steps[] = { 1, 2, 4 };
+        int cur = 0;
+        for (int i = 0; i < 3; i++) if (steps[i] == g_perf_cdspeed) cur = i;
+        int next = steps[(cur + 1) % 3];
+        perf_apply_cdspeed(next);
+        cdrom_set_speed(next);   /* live; boot stays 1x via g_game_divisor */
+        save_tuning_ini();
+        host_osd_push(next == 1 ? "CD speed: authentic 1x" : "CD speed raised", 1300);
+        shortcut_build_rows(PSM_PAGE_PERF);
+        break;
+    }
+    case PSM_ACT_P_IDLESKIP:
+        perf_apply_idleskip(!g_perf_idleskip);
+        save_tuning_ini();
+        host_osd_push(g_perf_idleskip ? "Idle-loop skip on" : "Idle-loop skip off", 1200);
+        shortcut_build_rows(PSM_PAGE_PERF);
+        break;
     case PSM_ACT_BACK:
         shortcut_menu_back();
         break;
@@ -9193,6 +9316,7 @@ static void shortcut_menu_back(void)
     int target = -1;
     if (page == PSM_PAGE_KEYS || page == PSM_PAGE_PADKEYS) target = PSM_PAGE_CONTROLLER;
     else if (page == PSM_PAGE_MEMCARDS) target = PSM_PAGE_GAME;
+    else if (page == PSM_PAGE_PERF) target = PSM_PAGE_GAME;
     if (target < 0) { shortcut_menu_close(); return; }
     psx_shortcut_menu_set_page(target);
     shortcut_build_rows(target);
@@ -21459,6 +21583,7 @@ session_reboot:
         }
     }
     load_input_config(argv[0]);
+    load_tuning_config(argv[0]);
     /* Optional user gamepad DB for pads outside SDL's built-in map. SDL3 ships
      * mappings for Xbox (One/Series), PS4/PS5 DualShock/DualSense, Switch Pro /
      * Joy-Con, Wii U Pro, Steam Controller/Deck and more; a gamecontrollerdb.txt

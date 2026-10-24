@@ -19,6 +19,7 @@ extern "C" {
 enum {
     PSM_PAGE_ROOT = 0,      /* unused in the sidebar layout */
     PSM_PAGE_GAME,
+    PSM_PAGE_PERF,
     PSM_PAGE_MEMCARDS,
     PSM_PAGE_VIDEO,
     PSM_PAGE_CONTROLLER,
@@ -39,7 +40,12 @@ enum {
     PSM_ACT_SAVE_MENU,
     PSM_ACT_MEMCARDS,
     PSM_ACT_DISC,
+    PSM_ACT_PAGE_PERF,
     PSM_ACT_QUIT,
+    /* performance page */
+    PSM_ACT_P_FASTLOAD,
+    PSM_ACT_P_CDSPEED,
+    PSM_ACT_P_IDLESKIP,
     /* memory-card page */
     PSM_ACT_MC_FORMAT1,
     PSM_ACT_MC_FORMAT2,
