@@ -46,6 +46,7 @@ enum {
     PSM_ACT_P_FASTLOAD,
     PSM_ACT_P_CDSPEED,
     PSM_ACT_P_IDLESKIP,
+    PSM_ACT_P_RT,
     /* memory-card page */
     PSM_ACT_MC_FORMAT1,
     PSM_ACT_MC_FORMAT2,

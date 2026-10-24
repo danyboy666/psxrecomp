@@ -5471,6 +5471,8 @@ static std::filesystem::path g_tuning_ini_path;
 static int g_perf_fastload = 0;   /* 0 = off, else host-pacing multiplier */
 static int g_perf_cdspeed  = 1;   /* 1 = authentic 1x                       */
 static int g_perf_idleskip = 0;   /* verified idle-loop skip                */
+static int g_perf_rt        = -1; /* -1 unset, 0 off, 1 on (frames below)   */
+static int g_perf_rt_frames = 2;
 extern int g_idle_skip_enabled;   /* interrupts.c                           */
 
 static void perf_apply_fastload(int mult) {
@@ -5491,6 +5493,16 @@ static void perf_apply_idleskip(int on) {
     g_idle_skip_enabled = g_perf_idleskip;
 }
 
+static void perf_apply_render_thread(int mode, int frames) {
+    /* Boot-only: the GL render thread starts at the first vblank. */
+    g_perf_rt = mode < 0 ? -1 : (mode ? 1 : 0);
+    g_perf_rt_frames = (frames == 1) ? 1 : 2;
+    if (g_perf_rt >= 0) {
+        g_render_thread = g_perf_rt;
+        g_render_thread_frames = g_perf_rt_frames;
+    }
+}
+
 static void save_tuning_ini(void) {
     if (g_tuning_ini_path.empty()) return;
     std::ofstream out(g_tuning_ini_path, std::ios::binary);
@@ -5499,14 +5511,16 @@ static void save_tuning_ini(void) {
            "[tuning]\n"
         << "fast_load = " << g_perf_fastload << "\n"
         << "cd_speed  = " << g_perf_cdspeed  << "\n"
-        << "idle_skip = " << g_perf_idleskip << "\n";
+        << "idle_skip = " << g_perf_idleskip << "\n"
+        << "render_thread = " << g_perf_rt << "\n"
+        << "rt_frames = " << g_perf_rt_frames << "\n";
     out.flush();
 }
 
 static void load_tuning_config(const char* argv0) {
     namespace fs = std::filesystem;
     g_tuning_ini_path = exe_dir_from_argv(argv0) / "tuning.ini";
-    int fast = 0, cd = 1, idle = 0;
+    int fast = 0, cd = 1, idle = 0, rt = -1, rtf = 2;
     std::error_code ec;
     if (fs::exists(g_tuning_ini_path, ec)) {
         std::ifstream in(g_tuning_ini_path);
@@ -5523,13 +5537,17 @@ static void load_tuning_config(const char* argv0) {
             if (key == "fast_load") fast = v;
             else if (key == "cd_speed") cd = v;
             else if (key == "idle_skip") idle = v;
+            else if (key == "render_thread") rt = v;
+            else if (key == "rt_frames") rtf = v;
         }
     }
     perf_apply_fastload(fast);
     perf_apply_cdspeed(cd);
     perf_apply_idleskip(idle);
-    std::fprintf(stdout, "psxrecomp: tuning fast_load=%d cd_speed=%d idle_skip=%d\n",
-                 g_perf_fastload, g_perf_cdspeed, g_perf_idleskip);
+    perf_apply_render_thread(rt, rtf);
+    std::fprintf(stdout, "psxrecomp: tuning fast_load=%d cd_speed=%d idle_skip=%d rt=%d/%d\n",
+                 g_perf_fastload, g_perf_cdspeed, g_perf_idleskip,
+                 g_perf_rt, g_perf_rt_frames);
 }
 
 static PsxJogconFfbBackend player_ffb_backend(PlayerInput& p) {
@@ -8809,15 +8827,20 @@ static void shortcut_build_rows(int page)
         break;
 
     case PSM_PAGE_PERF: {
-        static char flval[24], cdval[24], isval[16];
+        static char flval[24], cdval[24], isval[16], rtval[16];
         if (g_perf_fastload <= 0) std::snprintf(flval, sizeof(flval), "OFF");
         else                      std::snprintf(flval, sizeof(flval), "HOST %dx", g_perf_fastload);
         std::snprintf(cdval, sizeof(cdval), "%dx", g_perf_cdspeed);
         std::snprintf(isval, sizeof(isval), "%s", g_perf_idleskip ? "ON" : "OFF");
+        if (g_perf_rt < 0)       std::snprintf(rtval, sizeof(rtval), "AUTO");
+        else if (!g_perf_rt)     std::snprintf(rtval, sizeof(rtval), "OFF");
+        else                     std::snprintf(rtval, sizeof(rtval), "%d FRAME%s",
+                                                g_perf_rt_frames, g_perf_rt_frames == 1 ? "" : "S");
         psx_shortcut_menu_set_title("PERFORMANCE");
         rows[n++] = { "FAST LOAD (HOST PACING)", flval, PSM_ACT_P_FASTLOAD, 1 };
         rows[n++] = { "CD DRIVE SPEED",          cdval, PSM_ACT_P_CDSPEED, 1 };
         rows[n++] = { "IDLE-LOOP SKIP",          isval, PSM_ACT_P_IDLESKIP, 1 };
+        rows[n++] = { "RENDER THREAD (RESTART)", rtval, PSM_ACT_P_RT, 1 };
         rows[n++] = { "BACK",                    NULL,  PSM_ACT_BACK, 1 };
         psx_shortcut_menu_set_page_tag("PERF");
         psx_shortcut_menu_set_hint("ENTER/X CYCLE   ESC BACK   FAST LOAD IS SAFE");
@@ -9092,6 +9115,19 @@ static void shortcut_menu_activate(void)
         cdrom_set_speed(next);   /* live; boot stays 1x via g_game_divisor */
         save_tuning_ini();
         host_osd_push(next == 1 ? "CD speed: authentic 1x" : "CD speed raised", 1300);
+        shortcut_build_rows(PSM_PAGE_PERF);
+        break;
+    }
+    case PSM_ACT_P_RT: {
+        /* cycle AUTO -> OFF -> 1 frame -> 2 frames */
+        int mode, frames;
+        if (g_perf_rt < 0)      { mode = 0; frames = 2; }
+        else if (!g_perf_rt)    { mode = 1; frames = 1; }
+        else if (g_perf_rt_frames == 1) { mode = 1; frames = 2; }
+        else                    { mode = -1; frames = 2; }
+        perf_apply_render_thread(mode, frames);
+        save_tuning_ini();
+        host_osd_push("Render pipeline change applies next launch", 1600);
         shortcut_build_rows(PSM_PAGE_PERF);
         break;
     }
