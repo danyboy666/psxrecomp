@@ -19157,9 +19157,12 @@ int main(int argc, char** argv) {
     {
         std::filesystem::path settings_path =
             exe_dir_from_argv(argv[0]) / "settings.toml";
+        /* The in-game menu persists video changes here too. It used to be
+         * launcher-only, so menu edits (upscaling included) were applied but
+         * never written for non-launcher builds. */
+        g_overlay_settings_path = settings_path;
 #if defined(RECOMP_LAUNCHER)
         g_lnch_settings_path = settings_path;
-        g_overlay_settings_path = settings_path;
 #endif
         PSXRecompV4::UserSettings us =
             PSXRecompV4::load_user_settings(settings_path);
