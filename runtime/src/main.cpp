@@ -63,7 +63,6 @@ extern "C" uint32_t g_guest_last_store_addr, g_guest_last_store_val;
 #include "gpu_sw_renderer.h"
 #include "gpu_render.h"
 #include "gpu_gl_renderer.h"
-#include "gpu_hd_textures.h"
 #include "render_pass.h"
 /* Declarations only: STB_IMAGE_IMPLEMENTATION lives in psx_window_icon.cpp. */
 #define STBI_NO_STDIO
@@ -8548,28 +8547,10 @@ static void savestate_menu_host_pause_loop(void) {
     savestate_input_guard_arm();
 }
 
-/* ---- HD-2D mode / extras persistence -------------------------------------
- * HD-2D = crisp HD over stable 3D: PGXP, xBR, mipmaps+aniso, FXAA HQ, bloom,
- * 16:9, 6x internal resolution and the hd2d post chain. The [video] extras the
- * settings.toml schema treats as preset-only (bloom, dithering, LOD/aniso,
- * chroma, antialias mode, post-shader, aspect) are kept in hd2d.ini next to
- * the executable so the mode and any manual overrides survive a restart. */
-static int   g_video_hd2d = 0;
-static int   g_hdtex_on = 0, g_hdtex_dump = 0;
-static std::string g_exe_dir_host;
-static std::string g_hd2d_pfx;
-static int hd2d_pack_has_replacements(void);
-static void shortcut_hdtex_set(int on, int dump);
-
 extern "C" int psx_debug_display_aspect(int num, int den, int adaptive);
-static void dynres_setup(void);
 
-static std::string hd2d_ini_path(void)
-{
-    std::string dir = g_exe_dir_host.empty() ? std::string(".") : g_exe_dir_host;
-    return dir + "/hd2d.ini";
-}
-
+/* Restore the faithful PSX look: native resolution, 4:3, nearest textures,
+ * no post AA/bloom/LOD/PGXP, accurate blending on. */
 static void shortcut_video_restore_defaults(void)
 {
     PsxHostVideoSettings v;
@@ -8599,184 +8580,6 @@ static void shortcut_video_restore_defaults(void)
     gl_renderer_set_pgxp_color_perspective(0);
     gl_renderer_set_pgxp_seam(0);
     gl_renderer_set_post_shader("");
-    g_video_hd2d = 0;
-}
-
-static void shortcut_video_extras_save(void)
-{
-    FILE *f = fopen(hd2d_ini_path().c_str(), "w");
-    if (!f) return;
-    fprintf(f, "hd2d=%d\nhdtex=%d\nhdtex_dump=%d\n", g_video_hd2d, g_hdtex_on, g_hdtex_dump);
-    fprintf(f, "bloom=%.3f\ndither=%d\nlod=%d\naniso=%d\nchroma=%d\naccurate=%d\npost_aa=%d\n",
-            g_video_bloom, g_video_dithering, g_video_texture_lod, g_video_aniso,
-            g_video_fmv_chroma, g_video_accurate_blending, g_video_post_aa);
-    fprintf(f, "aspect=%d:%d\ninternal=%d\ndynres=%d\nframegen=%d\n",
-            g_video_aspect_num, g_video_aspect_den, g_video_internal_res,
-            g_video_dynres, g_frame_generation);
-    fprintf(f, "texfilter=%d\nfmvfilter=%d\n", g_video_texfilter, g_video_fmv_filter);
-    fclose(f);
-}
-
-static int g_hd2d_ini_dynres = 0, g_hd2d_ini_framegen = 0;
-static int g_hd2d_ini_texfilter = PSX_TEXTURE_FILTER_NEAREST;
-static int g_hd2d_ini_fmvfilter = 0;
-
-/* Parse hd2d.ini into the live video globals. Safe to call before the GL
- * context exists (no renderer calls); the restart-only scale fields are read
- * here so the surface is allocated at the right resolution. */
-static void shortcut_video_extras_parse(void)
-{
-    FILE *f = fopen(hd2d_ini_path().c_str(), "r");
-    if (!f) return;
-    char line[128];
-    int aw = 4, ah = 3, have_tf = 0, have_dyn = 0, have_fg = 0;
-    while (fgets(line, sizeof(line), f)) {
-        int n = 0;
-        if (sscanf(line, "hd2d=%d", &n) == 1) g_video_hd2d = n ? 1 : 0;
-        else if (sscanf(line, "hdtex=%d", &n) == 1) g_hdtex_on = n ? 1 : 0;
-        else if (sscanf(line, "hdtex_dump=%d", &n) == 1) g_hdtex_dump = n ? 1 : 0;
-        else if (sscanf(line, "bloom=%f", &g_video_bloom) == 1) {}
-        else if (sscanf(line, "dither=%d", &n) == 1) g_video_dithering = n;
-        else if (sscanf(line, "lod=%d", &n) == 1) g_video_texture_lod = n;
-        else if (sscanf(line, "aniso=%d", &n) == 1) g_video_aniso = n;
-        else if (sscanf(line, "chroma=%d", &n) == 1) g_video_fmv_chroma = n;
-        else if (sscanf(line, "accurate=%d", &n) == 1) g_video_accurate_blending = n;
-        else if (sscanf(line, "post_aa=%d", &n) == 1) g_video_post_aa = n;
-        else if (sscanf(line, "aspect=%d:%d", &aw, &ah) == 2) {}
-        else if (sscanf(line, "internal=%d", &n) == 1 && g_video_hd2d) g_video_internal_res = n;
-        else if (sscanf(line, "dynres=%d", &n) == 1) { g_hd2d_ini_dynres = n ? 1 : 0; have_dyn = 1; }
-        else if (sscanf(line, "framegen=%d", &n) == 1) { g_hd2d_ini_framegen = n ? 1 : 0; have_fg = 1; }
-        else if (sscanf(line, "texfilter=%d", &n) == 1) { g_hd2d_ini_texfilter = n; have_tf = 1; }
-        else if (sscanf(line, "fmvfilter=%d", &n) == 1) g_hd2d_ini_fmvfilter = n;
-    }
-    fclose(f);
-    if (g_video_hd2d && !have_tf) g_hd2d_ini_texfilter = PSX_TEXTURE_FILTER_XBR;
-    if (g_video_hd2d && !have_dyn) g_hd2d_ini_dynres = 1;
-    if (g_video_hd2d && !have_fg) g_hd2d_ini_framegen = 1;
-    if (g_video_hd2d) {
-        /* internal set above; dynres/framegen applied by the GL stage */
-        if (aw > 0 && ah > 0) { g_video_aspect_num = aw; g_video_aspect_den = ah; }
-    }
-}
-
-/* Apply the parsed extras once the renderer context exists. */
-static void shortcut_video_extras_apply_gl(void)
-{
-    gl_renderer_set_post_aa(g_video_post_aa);
-    gl_renderer_set_bloom(g_video_bloom);
-    gl_renderer_set_dithering(g_video_dithering);
-    gl_renderer_set_texture_lod(g_video_texture_lod, g_video_aniso);
-    gl_renderer_set_fmv_chroma_smoothing(g_video_fmv_chroma);
-    gl_renderer_set_accurate_blending(g_video_accurate_blending);
-    if (g_video_aspect_num > 0 && g_video_aspect_den > 0 &&
-        (g_video_aspect_num != 4 || g_video_aspect_den != 3))
-        psx_debug_display_aspect(g_video_aspect_num, g_video_aspect_den, 0);
-    if (g_video_hd2d) {
-        g_video_texfilter = g_hd2d_ini_texfilter;
-        if (g_mod_texfilter < 0) gr_set_texture_filter(g_video_texfilter);
-        g_video_fmv_filter = g_hd2d_ini_fmvfilter;
-        if (g_gl_active) gl_renderer_set_fmv_filter(g_video_fmv_filter);
-        if (g_hd2d_ini_dynres) {
-            g_video_dynres = 1;
-            dynres_setup();
-            if (!g_dynres.active && gl_renderer_dynamic_resolution_ceiling() >= 2)
-                g_dynres.active = true;
-            gl_renderer_set_dynamic_resolution(1);
-        }
-        gpu_texture_correction_set(1);
-        gl_renderer_set_pgxp_depth(1);
-        gl_renderer_set_pgxp_color_perspective(1);
-        gl_renderer_set_pgxp_seam(1);
-        if (!g_hd2d_pfx.empty()) gl_renderer_set_post_shader(g_hd2d_pfx.c_str());
-        if (g_hd2d_ini_framegen && g_gl_active)
-            gl_renderer_set_frame_generation(1);
-        if (hd2d_pack_has_replacements())
-            shortcut_hdtex_set(1, g_hdtex_dump);
-    }
-}
-
-/* Legacy combined entry (used after the context is up). */
-static void shortcut_video_extras_load(void)
-{
-    shortcut_video_extras_parse();
-    shortcut_video_extras_apply_gl();
-}
-
-static std::string hd2d_pack_root(void)
-{
-    std::string dir = g_exe_dir_host.empty() ? std::string(".") : g_exe_dir_host;
-    return dir + "/mods/texture-packs/SLUS-P0120";
-}
-
-static int hd2d_pack_has_replacements(void)
-{
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    fs::path dir = fs::path(hd2d_pack_root()) / "replacements";
-    if (!fs::is_directory(dir, ec)) return 0;
-    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-        if (!it->is_regular_file(ec)) continue;
-        const std::string n = it->path().filename().string();
-        if (n.rfind("texupload-", 0) == 0 || n.rfind("texpage-", 0) == 0) return 1;
-    }
-    return 0;
-}
-
-static void shortcut_hdtex_set(int on, int dump)
-{
-    g_hdtex_on = on ? 1 : 0;
-    g_hdtex_dump = dump ? 1 : 0;
-    char err[256] = "";
-    const std::string root = hd2d_pack_root();
-    if (!gpu_hd_textures_configure(root.c_str(), g_hdtex_on, g_hdtex_dump,
-                                   err, sizeof(err))) {
-        host_osd_push(err[0] ? err : "HD textures unavailable", 2200);
-    } else {
-        host_osd_push(g_hdtex_on ? (g_hdtex_dump ? "HD textures: replacements + dump"
-                                                 : "HD textures: on")
-                                 : (g_hdtex_dump ? "HD textures: dumping" : "HD textures: off"),
-                      1600);
-    }
-}
-
-static void shortcut_video_apply_hd2d(int on)
-{
-    if (!on) {
-        shortcut_video_restore_defaults();
-        host_osd_push("HD-2D mode: off (PSX defaults)", 1800);
-        shortcut_video_extras_save();
-        return;
-    }
-    PsxHostVideoSettings v;
-    psx_video_current(&v);
-    v.internal_resolution = 1440;            /* restart to apply */
-    g_video_internal_res = 1440;
-    v.dynamic_resolution = 1;
-    v.texture_filter = PSX_TEXTURE_FILTER_XBR;     /* xBR smoothing */
-    g_hd2d_ini_texfilter = PSX_TEXTURE_FILTER_XBR;
-    g_hd2d_ini_fmvfilter = PSXRecompV4::VIDEO_FMV_FILTER_DEFAULT;
-    v.present_linear = 1;
-    v.frame_generation = 1;
-    psx_video_apply_live(&v);
-    g_video_aspect_num = 16; g_video_aspect_den = 9;
-    psx_debug_display_aspect(16, 9, 0);
-    g_video_post_aa = 2;  gl_renderer_set_post_aa(2);          /* FXAA HQ */
-    g_video_bloom = 0.6f; gl_renderer_set_bloom(0.6f);
-    g_video_dithering = 0; gl_renderer_set_dithering(0);       /* clean gradients */
-    g_video_texture_lod = 1; g_video_aniso = 8;
-    gl_renderer_set_texture_lod(1, 8);
-    g_video_fmv_chroma = 1; gl_renderer_set_fmv_chroma_smoothing(1);
-    g_video_accurate_blending = 1; gl_renderer_set_accurate_blending(1);
-    gpu_texture_correction_set(1);                             /* PGXP */
-    gl_renderer_set_pgxp_depth(1);
-    gl_renderer_set_pgxp_color_perspective(1);
-    gl_renderer_set_pgxp_seam(1);                              /* fine */
-    if (!g_hd2d_pfx.empty()) gl_renderer_set_post_shader(g_hd2d_pfx.c_str());
-    g_video_hd2d = 1;
-    /* If the user has authored replacements, show them automatically. */
-    if (hd2d_pack_has_replacements()) shortcut_hdtex_set(1, 0);
-    host_osd_push("HD-2D mode: on (restart for upscaling)", 2000);
-    shortcut_video_extras_save();
 }
 
 /* ---- In-game shortcut menu (F1) -------------------------------------------
@@ -8951,12 +8754,11 @@ static void shortcut_build_rows(int page)
         static char vA[32], vB[32], vC[64], vD[32];
         shortcut_video_read(&v);
         psx_shortcut_menu_set_title("VIDEO");
-        psx_shortcut_menu_set_page_tag(g_video_hd2d ? "HD-2D" : "OPENGL");
+        psx_shortcut_menu_set_page_tag("OPENGL");
         std::snprintf(vA, sizeof(vA), "%d:%d", v.aspect_w, v.aspect_h);
         std::snprintf(vB, sizeof(vB), "%s", shortcut_ir_label(v.internal_res));
         std::snprintf(vC, sizeof(vC), "%s", shortcut_texfilter_label(v.texfilter));
         std::snprintf(vD, sizeof(vD), "%s", shortcut_fmv_label(v.fmv_filter));
-        rows[n++] = { "HD-2D MODE", onoff(g_video_hd2d), PSM_ACT_V_HD2D, 1 };
         rows[n++] = { "DISPLAY RATIO", (v.aspect_w == 4 && v.aspect_h == 3) ? "4:3 ORIGINAL" : "16:9 WIDESCREEN", PSM_ACT_V_ASPECT, 1 };
         rows[n++] = { "UPSCALING  (restart)", vB, PSM_ACT_V_INTERNAL, 1 };
         rows[n++] = { "DYNAMIC RESOLUTION", onoff(v.dynres), PSM_ACT_V_DYNRES, 1 };
@@ -8979,8 +8781,6 @@ static void shortcut_build_rows(int page)
         rows[n++] = { "MIPMAPS + ANISO", v.lod_mipmap ? "ON" : "OFF", PSM_ACT_V_LOD, 1 };
         rows[n++] = { "ANISOTROPIC", (v.aniso >= 16 ? "16x" : v.aniso >= 8 ? "8x" : v.aniso >= 4 ? "4x" : "1x"), PSM_ACT_V_ANISO, 1 };
         rows[n++] = { "ACCURATE BLENDING", onoff(v.accurate), PSM_ACT_V_ACCURATE, 1 };
-        rows[n++] = { "HD TEXTURES (OPENGL)", onoff(g_hdtex_on), PSM_ACT_V_HDTEX, 1 };
-        rows[n++] = { "DUMP TEXTURES", onoff(g_hdtex_dump), PSM_ACT_V_HDTEX_DUMP, 1 };
         rows[n++] = { "RESTORE DEFAULT SETTINGS", NULL, PSM_ACT_V_RESTORE, 1 };
         rows[n++] = { "RESUME GAME", NULL, PSM_ACT_BACK, 1 };
         psx_shortcut_menu_set_hint("ENTER/X TOGGLE   LEFT/RIGHT SECTION   ESC RESUME");
@@ -9317,21 +9117,6 @@ static void shortcut_menu_activate(void)
     case PSM_ACT_V_RESTORE:
         shortcut_video_restore_defaults();
         host_osd_push("Video settings restored to defaults", 1600);
-        shortcut_video_extras_save();
-        shortcut_build_rows(PSM_PAGE_VIDEO);
-        break;
-    case PSM_ACT_V_HD2D:
-        shortcut_video_apply_hd2d(!g_video_hd2d);
-        shortcut_build_rows(PSM_PAGE_VIDEO);
-        break;
-    case PSM_ACT_V_HDTEX:
-        shortcut_hdtex_set(!g_hdtex_on, g_hdtex_dump);
-        shortcut_video_extras_save();
-        shortcut_build_rows(PSM_PAGE_VIDEO);
-        break;
-    case PSM_ACT_V_HDTEX_DUMP:
-        shortcut_hdtex_set(g_hdtex_on, !g_hdtex_dump);
-        shortcut_video_extras_save();
         shortcut_build_rows(PSM_PAGE_VIDEO);
         break;
     case PSM_ACT_C_P1_DEVICE: shortcut_cycle_device(0); shortcut_build_rows(PSM_PAGE_CONTROLLER); break;
@@ -21810,16 +21595,6 @@ session_reboot:
             std::fprintf(stdout, "psxrecomp: internal resolution Match display: "
                          "%d px -> %dx requested\n", dh, s);
         }
-        /* HD-2D persisted upscaling: resolve the internal scale before the
-         * hr surface is allocated at context init. */
-        shortcut_video_extras_parse();
-        if (g_video_hd2d && g_video_internal_res != PSX_IR_UNSET && g_video_scale_applies) {
-            const int s = psx_resolve_internal_scale_ss(
-                g_video_internal_res, g_video_ref_lines,
-                psx_sdl_display_pixel_height(sdl_window), GL_MAX_INTERNAL_SCALE,
-                g_video_ss_milli);
-            if (s > 0) { gr_set_scale(s); g_video_requested_scale = s; }
-        }
         gl_renderer_set_swap_interval(present_effective_swap_interval()); /* applied at context init */
         /* Dynamic resolution: the surfaces are allocated at the scale above
          * (the ceiling) and the level steps under it (dynres_setup). */
@@ -21847,17 +21622,6 @@ session_reboot:
         g_gl_active = (gl_renderer_init_context(sdl_window) != 0);
         dynres_setup();
         psx_video_current(&g_video_boot);  /* boot snapshot for restart-only rows */
-        /* Persistent HD-2D extras / manual video overrides. */
-        g_exe_dir_host = exe_dir_from_argv(argv[0]).string();
-        g_hd2d_pfx = g_exe_dir_host + "/mods/hd2d.pfx";
-        {
-            std::error_code e2;
-            if (!std::filesystem::exists(g_hd2d_pfx, e2))
-                g_hd2d_pfx = "mods/hd2d.pfx";
-        }
-        shortcut_video_extras_load();
-        if (g_hdtex_on || g_hdtex_dump)
-            shortcut_hdtex_set(g_hdtex_on, g_hdtex_dump);
         recomp_overlay_setup(argv[0], s_picker_game_name);
         if (dbg_live_scale && g_gl_active) {
             if (!dynres_requested()) g_dynres.active = false;
