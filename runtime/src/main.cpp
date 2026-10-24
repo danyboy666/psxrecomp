@@ -5550,6 +5550,192 @@ static void load_tuning_config(const char* argv0) {
                  g_perf_rt, g_perf_rt_frames);
 }
 
+/* ------------------------------------------------------------------ */
+/* In-game VIDEO settings persistence (video.ini next to the exe).      */
+/*                                                                      */
+/* The framework persists the fields in PsxHostVideoSettings through    */
+/* settings.toml, but the menu owns more of the pipeline than that      */
+/* struct carries (display aspect, post AA, FMV chroma, dithering,      */
+/* bloom, mipmaps/aniso, accurate blending, PGXP). Keep one authoritative */
+/* file for every VIDEO row, applied after settings.toml at boot.       */
+/*                                                                      */
+/* preset: optimal = match-display borderless baseline (default)        */
+/*         faithful = original 240p/4:3 look                            */
+/*         custom  = the player changed individual rows                 */
+/* ------------------------------------------------------------------ */
+static std::filesystem::path g_video_ini_path;
+static int  g_video_mode = 1;   /* 1 optimal (default), 2 faithful, 0 custom */
+/* The display aspect the player chose. The startup "widescreen is mod-owned"
+ * clamp runs after this file is read, so keep the choice and re-apply it once
+ * past the clamp (video_reapply_aspect). */
+static int  g_video_desired_anum = 4, g_video_desired_aden = 3;
+
+static const char* video_mode_name(int m) {
+    return m == 1 ? "OPTIMAL" : (m == 2 ? "FAITHFUL" : "CUSTOM");
+}
+
+static void video_preset_optimal(void) {
+    g_video_mode = 1;
+    g_fullscreen = 1;                       /* borderless, desktop resolution */
+    g_video_internal_res = PSX_IR_DISPLAY;  /* match the running display     */
+    g_video_dynres = 1;                     /* hold 60 fps under load        */
+    g_video_dynres_min = 720;
+    g_video_aspect_num = 4; g_video_aspect_den = 3;
+    g_video_texfilter = 1;                  /* bilinear                      */
+    g_video_fmv_filter = 3;                 /* bicubic                       */
+    g_video_post_aa = 1;                    /* FXAA                          */
+    g_video_fmv_chroma = 1;
+    g_video_scanlines = 0;
+    g_video_dithering = 1;
+    g_video_bloom = 0.0f;
+    g_video_texture_lod = 1;
+    g_video_aniso = 4;
+    g_video_accurate_blending = 1;
+    g_video_perspective_texturing = 0;
+    g_video_pgxp_depth_buffer = 0;
+    g_video_pgxp_color_correction = 0;
+}
+
+static void video_preset_faithful(void) {
+    g_video_mode = 2;
+    g_video_internal_res = PSX_IR_NATIVE;
+    g_video_dynres = 0;
+    g_video_aspect_num = 4; g_video_aspect_den = 3;
+    g_video_texfilter = 0;                  /* nearest                       */
+    g_video_fmv_filter = 0;
+    g_video_post_aa = 0;
+    g_video_fmv_chroma = 0;
+    g_video_scanlines = 0;
+    g_video_dithering = 1;
+    g_video_bloom = 0.0f;
+    g_video_texture_lod = 0;
+    g_video_aniso = 1;
+    g_video_accurate_blending = 1;
+    g_video_perspective_texturing = 0;
+    g_video_pgxp_depth_buffer = 0;
+    g_video_pgxp_color_correction = 0;
+}
+
+static void save_video_ini(void) {
+    if (g_video_ini_path.empty()) return;
+    std::ofstream out(g_video_ini_path, std::ios::binary);
+    if (!out) return;
+    out << "; PSXRecomp DW7 VIDEO settings (written by the in-game menu).\n"
+           "preset = \"" << video_mode_name(g_video_mode) << "\"\n"
+        << "fullscreen = " << g_fullscreen << "\n"
+        << "internal_res = " << g_video_internal_res << "\n"
+        << "dynres = " << g_video_dynres << "\n"
+        << "dynres_min = " << g_video_dynres_min << "\n"
+        << "aspect_num = " << g_video_aspect_num << "\n"
+        << "aspect_den = " << g_video_aspect_den << "\n"
+        << "texfilter = " << g_video_texfilter << "\n"
+        << "fmv_filter = " << g_video_fmv_filter << "\n"
+        << "post_aa = " << g_video_post_aa << "\n"
+        << "fmv_chroma = " << g_video_fmv_chroma << "\n"
+        << "scanlines = " << (g_video_scanlines ? 1 : 0) << "\n"
+        << "dithering = " << g_video_dithering << "\n"
+        << "bloom_x10 = " << (int)(g_video_bloom * 10.0f + 0.5f) << "\n"
+        << "lod = " << g_video_texture_lod << "\n"
+        << "aniso = " << g_video_aniso << "\n"
+        << "accurate = " << g_video_accurate_blending << "\n"
+        << "pgxp_tex = " << g_video_perspective_texturing << "\n"
+        << "pgxp_depth = " << g_video_pgxp_depth_buffer << "\n"
+        << "pgxp_color = " << g_video_pgxp_color_correction << "\n";
+    out.flush();
+}
+
+static void load_video_config(const char* argv0) {
+    namespace fs = std::filesystem;
+    g_video_ini_path = exe_dir_from_argv(argv0) / "video.ini";
+    std::error_code ec;
+    if (!fs::exists(g_video_ini_path, ec)) {
+        video_preset_optimal();
+        save_video_ini();
+        std::fprintf(stdout, "psxrecomp: video.ini not found; wrote OPTIMAL defaults "
+                     "(fullscreen, match display, 4:3)\n");
+        return;
+    }
+    std::ifstream in(g_video_ini_path);
+    std::string line;
+    std::string preset = "OPTIMAL";
+    int fullscreen = 1, ir = PSX_IR_DISPLAY, dynres = 1, dynmin = 720;
+    int anum = 4, aden = 3, texf = 1, fmvf = 3, aa = 1, chroma = 1, scan = 0;
+    int dith = 1, bloom_x10 = 0, lod = 1, aniso = 4, accurate = 1;
+    int pgxp_tex = 0, pgxp_depth = 0, pgxp_color = 0;
+    while (std::getline(in, line)) {
+        const auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = line.substr(0, eq);
+        std::string val = line.substr(eq + 1);
+        auto trim = [](std::string& t) {
+            const auto b = t.find_first_not_of(" \t\r\"");
+            const auto e = t.find_last_not_of(" \t\r\"");
+            t = (b == std::string::npos) ? "" : t.substr(b, e - b + 1);
+        };
+        trim(key); trim(val);
+        const int iv = std::atoi(val.c_str());
+        if (key == "preset") preset = val;
+        else if (key == "fullscreen") fullscreen = iv;
+        else if (key == "internal_res") ir = iv;
+        else if (key == "dynres") dynres = iv;
+        else if (key == "dynres_min") dynmin = iv;
+        else if (key == "aspect_num") anum = iv;
+        else if (key == "aspect_den") aden = iv;
+        else if (key == "texfilter") texf = iv;
+        else if (key == "fmv_filter") fmvf = iv;
+        else if (key == "post_aa") aa = iv;
+        else if (key == "fmv_chroma") chroma = iv;
+        else if (key == "scanlines") scan = iv;
+        else if (key == "dithering") dith = iv;
+        else if (key == "bloom_x10") bloom_x10 = iv;
+        else if (key == "lod") lod = iv;
+        else if (key == "aniso") aniso = iv;
+        else if (key == "accurate") accurate = iv;
+        else if (key == "pgxp_tex") pgxp_tex = iv;
+        else if (key == "pgxp_depth") pgxp_depth = iv;
+        else if (key == "pgxp_color") pgxp_color = iv;
+    }
+    g_video_mode = (preset == "OPTIMAL") ? 1 : (preset == "FAITHFUL") ? 2 : 0;
+    g_fullscreen = fullscreen;
+    g_video_internal_res = ir;
+    g_video_dynres = dynres;
+    g_video_dynres_min = dynmin;
+    g_video_aspect_num = anum > 0 ? anum : 4;
+    g_video_aspect_den = aden > 0 ? aden : 3;
+    g_video_desired_anum = g_video_aspect_num;
+    g_video_desired_aden = g_video_aspect_den;
+    g_video_texfilter = texf;
+    g_video_fmv_filter = fmvf;
+    g_video_post_aa = aa;
+    g_video_fmv_chroma = chroma;
+    g_video_scanlines = scan;
+    g_video_dithering = dith;
+    g_video_bloom = (float)bloom_x10 / 10.0f;
+    g_video_texture_lod = lod;
+    g_video_aniso = aniso;
+    g_video_accurate_blending = accurate;
+    g_video_perspective_texturing = pgxp_tex;
+    g_video_pgxp_depth_buffer = pgxp_depth;
+    g_video_pgxp_color_correction = pgxp_color;
+    std::fprintf(stdout, "psxrecomp: video.ini %s (fullscreen %d, res %d, %d:%d)\n",
+                 video_mode_name(g_video_mode), g_fullscreen, g_video_internal_res,
+                 g_video_aspect_num, g_video_aspect_den);
+}
+
+/* Past the startup 4:3 clamp: restore the player's chosen display aspect so a
+ * 16:9 request is actually presented (stretched; DW7 has no widescreen
+ * rendering sites, so this is presentation-only). */
+static void video_reapply_aspect(void) {
+    if (g_video_desired_anum == 4 && g_video_desired_aden == 3) return;
+    g_video_aspect_num = g_video_desired_anum;
+    g_video_aspect_den = g_video_desired_aden;
+    gl_renderer_set_display_aspect(g_video_aspect_num, g_video_aspect_den);
+    vk_renderer_set_display_aspect(g_video_aspect_num, g_video_aspect_den);
+    std::fprintf(stdout, "psxrecomp: display aspect %d:%d (presentation stretch; "
+                 "no widescreen rendering for this title)\n",
+                 g_video_aspect_num, g_video_aspect_den);
+}
+
 static PsxJogconFfbBackend player_ffb_backend(PlayerInput& p) {
     return psx_jogcon_haptic_backend(&p.ffb_haptic);
 }
@@ -8649,7 +8835,8 @@ static void shortcut_video_restore_defaults(void)
 {
     PsxHostVideoSettings v;
     psx_video_current(&v);
-    v.fullscreen = 0;
+    /* Faithful means the original picture, not a windowed mode: keep the
+     * player's fullscreen choice. */
     v.internal_resolution = PSX_IR_NATIVE;
     g_video_internal_res = PSX_IR_NATIVE;
     v.dynamic_resolution = 0;
@@ -8674,6 +8861,8 @@ static void shortcut_video_restore_defaults(void)
     gl_renderer_set_pgxp_color_perspective(0);
     gl_renderer_set_pgxp_seam(0);
     gl_renderer_set_post_shader("");
+    g_video_mode = 2;
+    save_video_ini();
 }
 
 /* ---- In-game shortcut menu (F1) -------------------------------------------
@@ -8875,7 +9064,8 @@ static void shortcut_build_rows(int page)
         std::snprintf(vB, sizeof(vB), "%s", shortcut_ir_label(v.internal_res));
         std::snprintf(vC, sizeof(vC), "%s", shortcut_texfilter_label(v.texfilter));
         std::snprintf(vD, sizeof(vD), "%s", shortcut_fmv_label(v.fmv_filter));
-        rows[n++] = { "DISPLAY RATIO", (v.aspect_w == 4 && v.aspect_h == 3) ? "4:3 ORIGINAL" : "16:9 WIDESCREEN", PSM_ACT_V_ASPECT, 1 };
+        rows[n++] = { "GRAPHICS MODE", video_mode_name(g_video_mode), PSM_ACT_V_MODE, 1 };
+        rows[n++] = { "DISPLAY RATIO  (restart)", (v.aspect_w == 4 && v.aspect_h == 3) ? "4:3 ORIGINAL" : "16:9 WIDESCREEN", PSM_ACT_V_ASPECT, 1 };
         rows[n++] = { "UPSCALING  (restart)", vB, PSM_ACT_V_INTERNAL, 1 };
         rows[n++] = { "DYNAMIC RESOLUTION", onoff(v.dynres), PSM_ACT_V_DYNRES, 1 };
         rows[n++] = { "FULLSCREEN",
@@ -8897,7 +9087,7 @@ static void shortcut_build_rows(int page)
         rows[n++] = { "MIPMAPS + ANISO", v.lod_mipmap ? "ON" : "OFF", PSM_ACT_V_LOD, 1 };
         rows[n++] = { "ANISOTROPIC", (v.aniso >= 16 ? "16x" : v.aniso >= 8 ? "8x" : v.aniso >= 4 ? "4x" : "1x"), PSM_ACT_V_ANISO, 1 };
         rows[n++] = { "ACCURATE BLENDING", onoff(v.accurate), PSM_ACT_V_ACCURATE, 1 };
-        rows[n++] = { "RESTORE DEFAULT SETTINGS", NULL, PSM_ACT_V_RESTORE, 1 };
+        rows[n++] = { "RESTORE FAITHFUL SETTINGS", NULL, PSM_ACT_V_RESTORE, 1 };
         rows[n++] = { "RESUME GAME", NULL, PSM_ACT_BACK, 1 };
         psx_shortcut_menu_set_hint("ENTER/X TOGGLE   LEFT/RIGHT SECTION   ESC RESUME");
         break;
@@ -9041,6 +9231,8 @@ static void shortcut_video_apply_p4_set(int which, int value)
     case 5: v.scanlines = value; break;
     }
     psx_video_apply_live(&v);
+    g_video_mode = 0;
+    save_video_ini();
 }
 
 static void shortcut_cycle_device(int p)
@@ -9075,6 +9267,41 @@ static void shortcut_apply_pad_mode(int p, int mode)
 
 static void shortcut_menu_close(void);
 static void shortcut_menu_back(void);
+
+static void shortcut_video_apply_preset(int mode)
+{
+    if (mode == 1) video_preset_optimal();
+    else           video_preset_faithful();
+
+    /* Framework-owned fields (also saved to settings.toml by apply_live). */
+    PsxHostVideoSettings v;
+    psx_video_current(&v);
+    v.fullscreen = g_fullscreen;
+    v.internal_resolution = g_video_internal_res;
+    v.dynamic_resolution = g_video_dynres;
+    v.texture_filter = g_video_texfilter;
+    v.fmv_filter = g_video_fmv_filter;
+    v.scanlines = g_video_scanlines ? 1 : 0;
+    psx_video_apply_live(&v);
+
+    /* Live pipeline state the struct does not carry. */
+    if (sdl_window) {
+        g_fullscreen = v.fullscreen;
+        (void)psx_window_fullscreen_set(sdl_window, &s_window_fullscreen, g_fullscreen);
+    }
+    (void)psx_debug_display_aspect(g_video_aspect_num, g_video_aspect_den, 0);
+    apply_internal_resolution(psx_sdl_display_pixel_height(nullptr));
+    gl_renderer_set_post_aa(g_video_post_aa);
+    gl_renderer_set_bloom(g_video_bloom);
+    gl_renderer_set_dithering(g_video_dithering);
+    gl_renderer_set_texture_lod(g_video_texture_lod, g_video_aniso);
+    gl_renderer_set_fmv_chroma_smoothing(g_video_fmv_chroma);
+    gl_renderer_set_accurate_blending(g_video_accurate_blending);
+    gl_renderer_set_pgxp_depth(g_video_pgxp_depth_buffer);
+    gl_renderer_set_pgxp_color_perspective(g_video_pgxp_color_correction);
+    psx_video_set_scanlines(g_video_scanlines ? 1 : 0, g_video_scanline_strength);
+    save_video_ini();
+}
 
 static void shortcut_menu_activate(void)
 {
@@ -9180,6 +9407,13 @@ static void shortcut_menu_activate(void)
     case PSM_ACT_MC_IMPORT2: shortcut_mc_import(1); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
     case PSM_ACT_MC_EXPORT2: shortcut_mc_export(1); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
 
+    case PSM_ACT_V_MODE: {
+        int next = (g_video_mode == 1) ? 2 : 1;
+        shortcut_video_apply_preset(next);
+        host_osd_push(next == 1 ? "Optimal graphics" : "Faithful graphics", 1500);
+        shortcut_build_rows(PSM_PAGE_VIDEO);
+        break;
+    }
     case PSM_ACT_V_ASPECT:
         if (g_video_aspect_num == 4 && g_video_aspect_den == 3) {
             g_video_aspect_num = 16; g_video_aspect_den = 9;
@@ -9188,6 +9422,10 @@ static void shortcut_menu_activate(void)
             g_video_aspect_num = 4; g_video_aspect_den = 3;
             psx_debug_display_aspect(4, 3, 0);
         }
+        g_video_desired_anum = g_video_aspect_num;
+        g_video_desired_aden = g_video_aspect_den;
+        g_video_mode = 0; save_video_ini();
+        host_osd_push("Display ratio set - restart to apply", 1600);
         shortcut_build_rows(PSM_PAGE_VIDEO);
         break;
     case PSM_ACT_V_INTERNAL: {
@@ -9227,6 +9465,7 @@ static void shortcut_menu_activate(void)
     case PSM_ACT_V_AA:
         g_video_post_aa = (g_video_post_aa + 1) % 3;
         gl_renderer_set_post_aa(g_video_post_aa);
+        g_video_mode = 0; save_video_ini();
         shortcut_build_rows(PSM_PAGE_VIDEO);
         break;
     case PSM_ACT_V_FMVFILTER: {
@@ -9238,25 +9477,30 @@ static void shortcut_menu_activate(void)
     case PSM_ACT_V_FMVCHROMA:
         g_video_fmv_chroma = !g_video_fmv_chroma;
         gl_renderer_set_fmv_chroma_smoothing(g_video_fmv_chroma);
+        g_video_mode = 0; save_video_ini();
         shortcut_build_rows(PSM_PAGE_VIDEO);
         break;
     case PSM_ACT_V_SCANLINES:
         psx_video_set_scanlines(g_video_scanlines ? 0 : 1, g_video_scanline_strength);
+        g_video_mode = 0; save_video_ini();
         shortcut_build_rows(PSM_PAGE_VIDEO);
         break;
     case PSM_ACT_V_DITHER:
         g_video_dithering = (g_video_dithering + 1) % 3;
         gl_renderer_set_dithering(g_video_dithering);
+        g_video_mode = 0; save_video_ini();
         shortcut_build_rows(PSM_PAGE_VIDEO);
         break;
     case PSM_ACT_V_BLOOM:
         g_video_bloom = (g_video_bloom <= 0.0f) ? 0.5f : (g_video_bloom <= 0.6f ? 1.0f : 0.0f);
         gl_renderer_set_bloom(g_video_bloom);
+        g_video_mode = 0; save_video_ini();
         shortcut_build_rows(PSM_PAGE_VIDEO);
         break;
     case PSM_ACT_V_LOD:
         g_video_texture_lod = g_video_texture_lod ? 0 : 1;
         gl_renderer_set_texture_lod(g_video_texture_lod, g_video_aniso);
+        g_video_mode = 0; save_video_ini();
         shortcut_build_rows(PSM_PAGE_VIDEO);
         break;
     case PSM_ACT_V_ANISO: {
@@ -9264,18 +9508,20 @@ static void shortcut_menu_activate(void)
         int next = (a < 4) ? 4 : (a < 8) ? 8 : (a < 16) ? 16 : 1;
         g_video_aniso = next;
         gl_renderer_set_texture_lod(g_video_texture_lod, g_video_aniso);
+        g_video_mode = 0; save_video_ini();
         shortcut_build_rows(PSM_PAGE_VIDEO);
         break;
     }
     case PSM_ACT_V_ACCURATE:
         g_video_accurate_blending = !g_video_accurate_blending;
         gl_renderer_set_accurate_blending(g_video_accurate_blending);
+        g_video_mode = 0; save_video_ini();
         shortcut_build_rows(PSM_PAGE_VIDEO);
         break;
 
     case PSM_ACT_V_RESTORE:
         shortcut_video_restore_defaults();
-        host_osd_push("Video settings restored to defaults", 1600);
+        host_osd_push("Faithful graphics restored - restart for upscaling/ratio", 2000);
         shortcut_build_rows(PSM_PAGE_VIDEO);
         break;
     case PSM_ACT_C_P1_DEVICE: shortcut_cycle_device(0); shortcut_build_rows(PSM_PAGE_CONTROLLER); break;
@@ -10517,6 +10763,9 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
          * locked: we squash IFF we stretch. depth24 always classifies as FMV
          * even if the ws layer is not engaged yet (4:3 titles). */
         fmv_frame = di.depth24 || !g_ws_engaged || gpu_ws_present_native_43() != 0;
+        /* True when the player configured a wide display ratio: FMV and
+         * 24-bit menu frames then stretch into it instead of pillarboxing. */
+
         /* MDEC movies are already decoded at their authored cadence and are
          * CPU/upload heavy. High-refresh crossfades only contend with decoding
          * and can starve audio, so present native-4:3/MDEC phases directly.
@@ -10568,6 +10817,8 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
         const bool nw_pin = g_ws_engaged &&
             (netplay_local_viewport_native_wide() ? g_ws_projection_mode == 2
                                                   : g_ws_native_wide != 0);
+        const bool wide_aspect_cfg =
+            g_video_aspect_num * 3 != g_video_aspect_den * 4;
 
         /* Ring the classification now that it's final (only the software/CPU
          * wide path below can still fall back — it amends this entry). A
@@ -10627,7 +10878,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
             } else {
                 gl_renderer_present_vram((int)di.display_x, (int)di.display_y,
                                          (int)present_w, (int)h, g_video_aa ? 1 : 0,
-                                         (fmv_frame || nw_pin) ? 1 : 0);
+                                         (!wide_aspect_cfg && (fmv_frame || nw_pin)) ? 1 : 0);
                 netplay_note_present();
                 return ep;
             }
@@ -10654,7 +10905,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
             } else {
                 vk_renderer_present_vram((int)di.display_x, (int)di.display_y,
                                          (int)present_w, (int)h, g_video_aa ? 1 : 0,
-                                         (fmv_frame || nw_pin) ? 1 : 0);
+                                         (!wide_aspect_cfg && (fmv_frame || nw_pin)) ? 1 : 0);
             }
             netplay_note_present();
             return ep;
@@ -10710,7 +10961,12 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
         }
         /* depth24 (MotK crawl is 128 lines): pin short bands for letterbox even
          * when fmv_frame is false on a plain 4:3 window (ws layer not engaged). */
-        pin_43 = fmv_frame || di.depth24 || (nw_pin && !wide_present);
+        /* Pinned 4:3 is the *native* presentation. When the player explicitly
+     * configured a wide display ratio, FMV and 24-bit (menu/title) frames
+     * stretch into it too instead of pillarboxing — otherwise switching to
+     * 16:9 appeared to do nothing on the game's own menu screens. */
+    pin_43 = !wide_aspect_cfg &&
+             (fmv_frame || di.depth24 || (nw_pin && !wide_present));
         if (!wide_present) {
             /* Never hires-present under netplay CPU-auth (even if settings say
              * 4× — that preference is offline-only). */
@@ -19266,6 +19522,9 @@ int main(int argc, char** argv) {
             g_video_aspect_num = us.aspect_num;
             g_video_aspect_den = us.aspect_den;
         }
+        /* The in-game menu's own VIDEO persistence wins over settings.toml and
+         * applies before the resolution/aspect/PGXP/renderer setup below. */
+        load_video_config(argv[0]);
         if (us.has_audio_freq)     g_audio_freq      = us.audio_freq;
         if (us.has_spu_hq)         g_audio_spu_hq    = us.spu_hq;
         if (us.has_rewind)        g_rewind_enabled = us.rewind ? 1 : 0;
@@ -21623,6 +21882,7 @@ session_reboot:
     }
     load_input_config(argv[0]);
     load_tuning_config(argv[0]);
+    video_reapply_aspect();
     /* Optional user gamepad DB for pads outside SDL's built-in map. SDL3 ships
      * mappings for Xbox (One/Series), PS4/PS5 DualShock/DualSense, Switch Pro /
      * Joy-Con, Wii U Pro, Steam Controller/Deck and more; a gamecontrollerdb.txt

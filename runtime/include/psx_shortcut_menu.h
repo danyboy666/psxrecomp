@@ -55,6 +55,7 @@ enum {
     PSM_ACT_MC_IMPORT2,
     PSM_ACT_MC_EXPORT2,
     /* video page */
+    PSM_ACT_V_MODE,
     PSM_ACT_V_FULLSCREEN,
     PSM_ACT_V_ASPECT,
     PSM_ACT_V_INTERNAL,
