@@ -11091,18 +11091,23 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
          * instead. Anything missing falls through to the native present. */
         {
             int ew = 0, eh = 0;
-            if (fmv_external_update((uint32_t)cdrom_get_setloc_lba(),
+            {
+                int dlba = cdrom_get_delivered_lba();
+                if (dlba < 0) dlba = cdrom_get_setloc_lba();
+            if (fmv_external_update((uint32_t)dlba,
                                     mdec_color_decode_count(),
                                     mdec_color_age_cycles())) {
                 const uint8_t* bgra = fmv_external_frame(&ew, &eh);
                 if (bgra && ew > 0 && eh > 0) {
                     gl_renderer_note_present_depth24(0);
-                    gl_renderer_present((const uint32_t*)bgra, ew, eh,
-                                        0 /* already upscaled: nearest */,
-                                        pin_43 ? 1 : 0, 0);
+                    gl_renderer_present_cached((const uint32_t*)bgra, ew, eh,
+                                              0 /* already upscaled */,
+                                              pin_43 ? 1 : 0,
+                                              (uint64_t)fmv_external_frame_index());
                     netplay_note_present();
                     return ep;
                 }
+            }
             }
         }
         gl_renderer_set_fmv_filter(g_video_fmv_filter);

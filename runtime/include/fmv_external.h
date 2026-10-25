@@ -37,6 +37,8 @@ int  fmv_external_update(uint32_t lba, uint64_t colour_decodes,
 /* Latest frame as BGRA (matches gl_renderer_present's GL_BGRA upload).
  * The pointer stays valid until the next update or shutdown. */
 const uint8_t* fmv_external_frame(int* w, int* h);
+/* Decoded frame index (monotonic within the stream) for present caching. */
+int64_t fmv_external_frame_index(void);
 int  fmv_external_active(void);
 
 /* One-line status for the debug server / OSD. */

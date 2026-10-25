@@ -5694,6 +5694,11 @@ static void glb_vram_transfer_in(int x,int y,int w,int h,const uint16_t *d){
 static void glb_vram_transfer_out(int x,int y,int w,int h,uint16_t *d){ depth24_upload_policy(); ensure_cpu(); sw_vram_transfer_out(x,y,w,h,d); }
 
 /* ---- context init / present -------------------------------------------- */
+/* Enhanced-FMV presents reuse the previous upload when the decoded frame has
+ * not changed (the caller presents at the 60 Hz cadence, the movie is 30 fps):
+ * a 2K BGRA re-upload every vblank otherwise starves the emulation thread. */
+static int s_present_skip_upload = 0;
+
 static void upload_present_tex(const uint32_t *pixels, int w, int h, int linear) {
     glBindTexture(GL_TEXTURE_2D, s_present_tex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, linear ? GL_LINEAR : GL_NEAREST);
@@ -5795,6 +5800,19 @@ static void present_set_scanline(GLint uOn, GLint uStr, GLint uLines,
     present_set_scanline(s_interp_uScanline, s_interp_uScanStrength,        \
                          s_interp_uScanLines, s_interp_uScanScale,          \
                          (pitch), (disp), (oh))
+
+/* Enhanced-FMV present: same path as gl_renderer_present, but `token` (the
+ * decoded frame index) lets repeated presents of an unchanged frame skip the
+ * texture upload. */
+void gl_renderer_present_cached(const uint32_t *pixels, int src_w, int src_h,
+                                int linear, int force_4_3, uint64_t token) {
+    static uint64_t s_last_token = ~0ull;
+    const int skip = (token == s_last_token);
+    s_last_token = token;
+    s_present_skip_upload = skip;
+    gl_renderer_present(pixels, src_w, src_h, linear, force_4_3, 0);
+    s_present_skip_upload = 0;
+}
 
 /* Display aspect for the present letterbox. Default 4:3 (native). When a wide
  * aspect is configured the 4:3 frame is stretched into it — paired with the
@@ -6662,7 +6680,8 @@ void gl_renderer_present(const uint32_t *pixels, int src_w, int src_h, int linea
                            : -1;          /* AA off: nearest, no shader work */
     glViewport(lx, ly, lw, lh);
     p_glActiveTexture(PSXGL_TEXTURE0);
-    upload_present_tex(pixels, src_w, src_h, filt_mode >= 0 ? 1 : 0);
+    if (!s_present_skip_upload || src_w != s_present_w || src_h != s_present_h)
+        upload_present_tex(pixels, src_w, src_h, filt_mode >= 0 ? 1 : 0);
     p_glUseProgram(s_present_prog); p_glUniform1i(s_present_uTex, 0);
     present_set_gamma(s_present_uGamma, 1);
     present_set_sharp(filt_mode, src_w, src_h, lw, lh);

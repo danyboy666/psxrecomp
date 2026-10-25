@@ -131,6 +131,7 @@ public:
             close();
             return false;
         }
+        codec_->thread_count = 4;   /* 2K H.264 at >=60 fps on a modern CPU */
         if (avcodec_open2(codec_, dec, nullptr) < 0) { close(); return false; }
         tb_ = fmt_->streams[vs_]->time_base;
         pkt_ = av_packet_alloc();
@@ -221,7 +222,7 @@ private:
             sw_w_ = frm->width; sw_h_ = frm->height; sw_fmt_ = (AVPixelFormat)frm->format;
             sws_ = sws_getContext(sw_w_, sw_h_, (AVPixelFormat)sw_fmt_,
                                   sw_w_, sw_h_, AV_PIX_FMT_BGRA,
-                                  SWS_BILINEAR, nullptr, nullptr, nullptr);
+                                  SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
         }
         if (!sws_) return;
         auto f = std::make_shared<Frame>();
@@ -308,6 +309,8 @@ struct State {
     int native_fps = 15;
     int last_index = -1;
     int idle_updates = 0;
+    uint32_t last_lba = 0;
+    uint64_t presented = 0, native_fallbacks = 0;
     std::shared_ptr<Frame> last;
     std::string status = "off";
     std::mutex copy_m;
@@ -397,6 +400,7 @@ extern "C" int fmv_external_update(uint32_t lba, uint64_t colour_decodes,
         return 0;
     }
     if (!mdec_recently_active(24)) return 0;
+    g.last_lba = lba;
     const Entry* e = entry_for_lba(lba);
     if (!e) {
         if (g.active >= 0) {
@@ -419,7 +423,9 @@ extern "C" int fmv_external_update(uint32_t lba, uint64_t colour_decodes,
         g.native_fps = e->fps > 0 ? e->fps : 15;
         g.last.reset();
         g.last_index = -1;
-        g.status = std::string("playing ") + e->name;
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "playing %s lba=%u", e->name.c_str(), lba);
+        g.status = buf;
     }
     /* Guest frame fraction: 0..1 of the current native frame, from guest
      * cycles since the last colour decode. A stall (load) freezes it. */
@@ -436,14 +442,27 @@ extern "C" int fmv_external_update(uint32_t lba, uint64_t colour_decodes,
     if (total > 0 && want >= total) want = total - 1;
     g.dec.set_want(want);
     auto f = g.dec.get(nullptr, nullptr);
-    if (!f) return 0;
+    if (!f) {
+        if (!g.last) g.native_fallbacks++;
+        return g.last ? 1 : 0;   /* never alternate with the native frame */
+    }
     if (f != g.last || f->idx != g.last_index) {
         g.last = f;          /* shared_ptr keeps the buffer alive */
         g.last_index = f->idx;
-        g.status = std::string("playing ") + g.entries[idx].name +
-                   " [" + std::to_string(f->idx) + "/" + std::to_string(total) + "]";
+        g.presented++;
+        char buf[192];
+        std::snprintf(buf, sizeof buf,
+                      "playing %s [%d/%d want=%d] lba=%u ext=%llu nat=%llu",
+                      g.entries[idx].name.c_str(), f->idx, total, want, lba,
+                      (unsigned long long)g.presented,
+                      (unsigned long long)g.native_fallbacks);
+        g.status = buf;
     }
     return 1;
+}
+
+extern "C" int64_t fmv_external_frame_index(void) {
+    return g.last ? (int64_t)g.last->idx : -1;
 }
 
 extern "C" const uint8_t* fmv_external_frame(int* w, int* h) {

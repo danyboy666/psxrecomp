@@ -172,6 +172,8 @@ void gl_renderer_runtime_diag(uint64_t out[6]);
  * content_w: if 0 < content_w < src_w, only columns [0, content_w) are shown
  * (left-aligned in the letterbox; the rest stays cleared black). Used to hide
  * a trailing depth24 margin without changing CRTC width / stretching. */
+void gl_renderer_present_cached(const uint32_t *pixels, int src_w, int src_h,
+                                int linear, int force_4_3, uint64_t token);
 void gl_renderer_present(const uint32_t *pixels, int src_w, int src_h, int linear,
                          int force_4_3, int content_w);
 
