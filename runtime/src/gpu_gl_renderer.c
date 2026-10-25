@@ -5698,6 +5698,8 @@ static void glb_vram_transfer_out(int x,int y,int w,int h,uint16_t *d){ depth24_
  * not changed (the caller presents at the 60 Hz cadence, the movie is 30 fps):
  * a 2K BGRA re-upload every vblank otherwise starves the emulation thread. */
 static int s_present_skip_upload = 0;
+static int s_present_external = 0;   /* this present is an enhanced FMV frame */
+static int s_ext_vsync = 0;          /* driver vsync temporarily enabled */
 
 static void upload_present_tex(const uint32_t *pixels, int w, int h, int linear) {
     glBindTexture(GL_TEXTURE_2D, s_present_tex);
@@ -5810,7 +5812,9 @@ void gl_renderer_present_cached(const uint32_t *pixels, int src_w, int src_h,
     const int skip = (token == s_last_token);
     s_last_token = token;
     s_present_skip_upload = skip;
+    s_present_external = 1;
     gl_renderer_present(pixels, src_w, src_h, linear, force_4_3, 0);
+    s_present_external = 0;
     s_present_skip_upload = 0;
 }
 
@@ -6716,6 +6720,16 @@ void gl_renderer_present(const uint32_t *pixels, int src_w, int src_h, int linea
     if (chroma) p_glUniform1i(s_present_uChroma, 0);
     p_glBindVertexArray(0); p_glUseProgram(0);
     pres_record(GL_PRES_CPU, 0, 0, src_w, src_h, lx, ly, lw, lh);
+    /* Enhanced FMV: align the swap to a vblank. With the wall-clock pacer and
+     * driver vsync off, the variable CPU upload shifts the swap phase against
+     * the panel scan and the picture tears/jumps. Native presents keep the
+     * configured interval. */
+    if (s_present_external) {
+        if (!s_ext_vsync) { (void)SDL_GL_SetSwapInterval(1); s_ext_vsync = 1; }
+    } else if (s_ext_vsync) {
+        (void)SDL_GL_SetSwapInterval(s_swap_interval);
+        s_ext_vsync = 0;
+    }
     hold_capture_drawable();
     latency_ring_mark(LAT_SWAP_BEGIN);
     gl_swap_with_osd();
@@ -10994,6 +11008,10 @@ void gl_renderer_present_vram(int disp_x, int disp_y, int w, int h, int linear,
     present_vram_impl(disp_x, disp_y, w, h, linear, force_4_3);
     dyn_after_present();
 }
+
+/* Enhanced-FMV presents bypass present_vram_impl, so keep the dynamic-
+ * resolution controller stepping (otherwise it stays pinned at the ceiling). */
+void gl_renderer_note_external_present(void) { dyn_after_present(); }
 
 int gl_renderer_present_wide_fbo(int disp_x, int disp_y, int disp_h, int linear) {
     int r = present_wide_fbo_impl(disp_x, disp_y, disp_h, linear);

@@ -10908,6 +10908,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
                             !wide_aspect_cfg ? 1 : 0,
                             ((uint64_t)fmv_external_generation() << 32) |
                             (uint64_t)(uint32_t)fmv_external_frame_index());
+                        gl_renderer_note_external_present();
                         netplay_note_present();
                         return ep;
                     }
@@ -11156,6 +11157,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
                                               pin_43 ? 1 : 0,
                                               ((uint64_t)fmv_external_generation() << 32) |
                                               (uint64_t)(uint32_t)fmv_external_frame_index());
+                    gl_renderer_note_external_present();
                     netplay_note_present();
                     return ep;
                 }
