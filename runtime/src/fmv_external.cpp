@@ -310,7 +310,11 @@ struct State {
     int last_index = -1;
     int idle_updates = 0;
     uint32_t last_lba = 0;
+    int cand_idx = -1, cand_frames = 0;
+    uint64_t cand_base = 0;
     uint64_t presented = 0, native_fallbacks = 0;
+    uint32_t generation = 0;
+    int no_interp = 0;
     std::shared_ptr<Frame> last;
     std::string status = "off";
     std::mutex copy_m;
@@ -337,6 +341,10 @@ extern "C" int fmv_external_init(const char* exe_dir) {
     if (!exe_dir || !*exe_dir) return 0;
     const char* env = std::getenv("PSX_EXTERNAL_FMV");
     g.enabled = env ? (std::atoi(env) != 0) : 1;
+    /* Default: native cadence (no interpolation) — RIFE can shimmer on fast
+     * motion; smooth playback is opt-in. */
+    const char* ni = std::getenv("PSX_FMV_NO_INTERP");
+    g.no_interp = ni ? (std::atoi(ni) != 0) : 1;
     g.dir = std::string(exe_dir) + "/fmv";
     const std::string manifest = g.dir + "/manifest.json";
     if (!load_manifest(manifest, g.entries)) {
@@ -377,6 +385,8 @@ extern "C" void fmv_external_shutdown(void) {
 extern "C" int fmv_external_available(void) { return g.available; }
 extern "C" void fmv_external_set_enabled(int on) { g.enabled = on ? 1 : 0; }
 extern "C" int fmv_external_enabled(void) { return g.enabled; }
+extern "C" void fmv_external_set_interp(int on) { g.no_interp = on ? 0 : 1; }
+extern "C" int fmv_external_interp(void) { return g.no_interp ? 0 : 1; }
 extern "C" int fmv_external_active(void) {
     return g.available && g.enabled && g.active >= 0 ? 1 : 0;
 }
@@ -400,33 +410,56 @@ extern "C" int fmv_external_update(uint32_t lba, uint64_t colour_decodes,
         return 0;
     }
     if (!mdec_recently_active(24)) return 0;
+    /* Sticky selection. Disc reads during a movie include overlay/code loads
+     * whose LBAs match no video range; dropping the stream for those made the
+     * picture alternate with the native frame. Only switch when a different
+     * range is seen consistently, and keep the current movie otherwise. */
+    const uint32_t prev_lba = g.last_lba;
     g.last_lba = lba;
     const Entry* e = entry_for_lba(lba);
-    if (!e) {
-        if (g.active >= 0) {
-            g.dec.close();
-            g.active = -1;
-            g.last.reset();
-            g.last_index = -1;
+    if (e) {
+        const int cand_idx = (int)(e - g.entries.data());
+        if (g.active == cand_idx) {
+            g.cand_idx = -1; g.cand_frames = 0;
+            /* Loop/restart: delivered LBA jumped back inside the same range. */
+            if (prev_lba > lba && prev_lba - lba > 1000 && g.active >= 0) {
+                g.base_decodes = colour_decodes;
+                g.generation++;
+                g.last.reset();
+                g.last_index = -1;
+                g.dec.set_want(0);
+                g.dec.set_want(0);
+            }
+        } else {
+            if (g.cand_idx != cand_idx) {
+                g.cand_idx = cand_idx;
+                g.cand_frames = 0;
+                /* Anchor on the first sighting, not on confirmation, so the
+                 * movie does not start a few frames late. */
+                g.cand_base = colour_decodes;
+            }
+            if (++g.cand_frames >= 6) {
+                g.cand_frames = 0;
+                g.cand_idx = -1;
+                if (!g.dec.open(g.dir + "/" + e->file, e->fps * 2, e->frames * 2)) {
+                    g.active = -1;
+                    g.status = "decode failed";
+                    return 0;
+                }
+                g.active = cand_idx;
+                g.generation++;
+                g.base_decodes = g.cand_base;
+                g.native_fps = e->fps > 0 ? e->fps : 15;
+                g.last.reset();
+                g.last_index = -1;
+                char buf[160];
+                std::snprintf(buf, sizeof buf, "playing %s lba=%u", e->name.c_str(), lba);
+                g.status = buf;
+            }
         }
-        return 0;
     }
-    const int idx = (int)(e - g.entries.data());
-    if (g.active != idx) {
-        if (!g.dec.open(g.dir + "/" + e->file, e->fps * 2, e->frames * 2)) {
-            g.active = -1;
-            g.status = "decode failed";
-            return 0;
-        }
-        g.active = idx;
-        g.base_decodes = colour_decodes;
-        g.native_fps = e->fps > 0 ? e->fps : 15;
-        g.last.reset();
-        g.last_index = -1;
-        char buf[160];
-        std::snprintf(buf, sizeof buf, "playing %s lba=%u", e->name.c_str(), lba);
-        g.status = buf;
-    }
+    if (g.active < 0) return 0;
+    const int idx = g.active;
     /* Guest frame fraction: 0..1 of the current native frame, from guest
      * cycles since the last colour decode. A stall (load) freezes it. */
     const uint64_t frame_cycles = 33868800ull / (uint64_t)(g.native_fps > 0 ? g.native_fps : 15);
@@ -436,7 +469,8 @@ extern "C" int fmv_external_update(uint32_t lba, uint64_t colour_decodes,
     else
         frac = 0.999;   /* stalled mid-frame: hold the next interpolated frame */
     double native_pos = (double)(colour_decodes - g.base_decodes) + frac;
-    int want = (int)(native_pos * 2.0);
+    int want = g.no_interp ? (int)((double)(colour_decodes - g.base_decodes)) * 2
+                           : (int)(native_pos * 2.0);
     if (want < 0) want = 0;
     const int total = g.entries[idx].frames * 2;
     if (total > 0 && want >= total) want = total - 1;
@@ -452,9 +486,9 @@ extern "C" int fmv_external_update(uint32_t lba, uint64_t colour_decodes,
         g.presented++;
         char buf[192];
         std::snprintf(buf, sizeof buf,
-                      "playing %s [%d/%d want=%d] lba=%u ext=%llu nat=%llu",
+                      "playing %s [%d/%d want=%d] lba=%u g=%u ext=%llu nat=%llu",
                       g.entries[idx].name.c_str(), f->idx, total, want, lba,
-                      (unsigned long long)g.presented,
+                      g.generation, (unsigned long long)g.presented,
                       (unsigned long long)g.native_fallbacks);
         g.status = buf;
     }
@@ -464,6 +498,8 @@ extern "C" int fmv_external_update(uint32_t lba, uint64_t colour_decodes,
 extern "C" int64_t fmv_external_frame_index(void) {
     return g.last ? (int64_t)g.last->idx : -1;
 }
+
+extern "C" uint32_t fmv_external_generation(void) { return g.generation; }
 
 extern "C" const uint8_t* fmv_external_frame(int* w, int* h) {
     if (!g.last) return nullptr;

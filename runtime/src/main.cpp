@@ -5567,6 +5567,7 @@ static void load_tuning_config(const char* argv0) {
 /* ------------------------------------------------------------------ */
 static std::filesystem::path g_video_ini_path;
 static int  g_video_mode = 1;   /* 1 optimal (default), 2 faithful, 0 custom */
+static int  g_video_fmv_mode = 1; /* 0 off, 1 on native cadence, 2 smooth */
 /* The display aspect the player chose. The startup "widescreen is mod-owned"
  * clamp runs after this file is read, so keep the choice and re-apply it once
  * past the clamp (video_reapply_aspect). */
@@ -5642,7 +5643,8 @@ static void save_video_ini(void) {
         << "accurate = " << g_video_accurate_blending << "\n"
         << "pgxp_tex = " << g_video_perspective_texturing << "\n"
         << "pgxp_depth = " << g_video_pgxp_depth_buffer << "\n"
-        << "pgxp_color = " << g_video_pgxp_color_correction << "\n";
+        << "pgxp_color = " << g_video_pgxp_color_correction << "\n"
+        << "enhanced_fmv = " << g_video_fmv_mode << "\n";
     out.flush();
 }
 
@@ -5663,7 +5665,7 @@ static void load_video_config(const char* argv0) {
     int fullscreen = 1, ir = PSX_IR_DISPLAY, dynres = 1, dynmin = 720;
     int anum = 4, aden = 3, texf = 1, fmvf = 3, aa = 1, chroma = 1, scan = 0;
     int dith = 1, bloom_x10 = 0, lod = 1, aniso = 4, accurate = 1;
-    int pgxp_tex = 0, pgxp_depth = 0, pgxp_color = 0;
+    int pgxp_tex = 0, pgxp_depth = 0, pgxp_color = 0, fmvmode = 1;
     while (std::getline(in, line)) {
         const auto eq = line.find('=');
         if (eq == std::string::npos) continue;
@@ -5696,6 +5698,7 @@ static void load_video_config(const char* argv0) {
         else if (key == "pgxp_tex") pgxp_tex = iv;
         else if (key == "pgxp_depth") pgxp_depth = iv;
         else if (key == "pgxp_color") pgxp_color = iv;
+        else if (key == "enhanced_fmv") fmvmode = iv;
     }
     g_video_mode = (preset == "OPTIMAL") ? 1 : (preset == "FAITHFUL") ? 2 : 0;
     g_fullscreen = fullscreen;
@@ -5719,6 +5722,7 @@ static void load_video_config(const char* argv0) {
     g_video_perspective_texturing = pgxp_tex;
     g_video_pgxp_depth_buffer = pgxp_depth;
     g_video_pgxp_color_correction = pgxp_color;
+    g_video_fmv_mode = fmvmode;
     std::fprintf(stdout, "psxrecomp: video.ini %s (fullscreen %d, res %d, %d:%d)\n",
                  video_mode_name(g_video_mode), g_fullscreen, g_video_internal_res,
                  g_video_aspect_num, g_video_aspect_den);
@@ -9067,6 +9071,15 @@ static void shortcut_build_rows(int page)
         std::snprintf(vC, sizeof(vC), "%s", shortcut_texfilter_label(v.texfilter));
         std::snprintf(vD, sizeof(vD), "%s", shortcut_fmv_label(v.fmv_filter));
         rows[n++] = { "GRAPHICS MODE", video_mode_name(g_video_mode), PSM_ACT_V_MODE, 1 };
+        {
+            static char fv[24];
+            if (!fmv_external_available())      std::snprintf(fv, sizeof(fv), "NO ASSETS");
+            else if (g_video_fmv_mode == 0)     std::snprintf(fv, sizeof(fv), "OFF");
+            else if (g_video_fmv_mode == 2)     std::snprintf(fv, sizeof(fv), "SMOOTH");
+            else                                std::snprintf(fv, sizeof(fv), "NATIVE");
+            rows[n++] = { "ENHANCED FMV", fv, PSM_ACT_V_FMV,
+                          fmv_external_available() ? 1 : 0 };
+        }
         rows[n++] = { "DISPLAY RATIO  (restart)", (v.aspect_w == 4 && v.aspect_h == 3) ? "4:3 ORIGINAL" : "16:9 WIDESCREEN", PSM_ACT_V_ASPECT, 1 };
         rows[n++] = { "UPSCALING  (restart)", vB, PSM_ACT_V_INTERNAL, 1 };
         rows[n++] = { "DYNAMIC RESOLUTION", onoff(v.dynres), PSM_ACT_V_DYNRES, 1 };
@@ -9413,6 +9426,19 @@ static void shortcut_menu_activate(void)
         int next = (g_video_mode == 1) ? 2 : 1;
         shortcut_video_apply_preset(next);
         host_osd_push(next == 1 ? "Optimal graphics" : "Faithful graphics", 1500);
+        shortcut_build_rows(PSM_PAGE_VIDEO);
+        break;
+    }
+    case PSM_ACT_V_FMV: {
+        /* OFF -> NATIVE (no interpolation) -> SMOOTH -> OFF */
+        g_video_fmv_mode = (g_video_fmv_mode == 0) ? 1 : (g_video_fmv_mode == 1) ? 2 : 0;
+        fmv_external_set_enabled(g_video_fmv_mode != 0);
+        fmv_external_set_interp(g_video_fmv_mode == 2);
+        g_video_mode = 0;
+        save_video_ini();
+        host_osd_push(g_video_fmv_mode == 0 ? "Enhanced FMV: off"
+                      : g_video_fmv_mode == 2 ? "Enhanced FMV: smooth"
+                                              : "Enhanced FMV: native cadence", 1500);
         shortcut_build_rows(PSM_PAGE_VIDEO);
         break;
     }
@@ -10862,6 +10888,31 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
         }
         if (g_gl_active && g_gl_fbo_present && !di.depth24 &&
             (!local_viewport_crop || local_viewport_wide) && !game_view) {
+            /* Enhanced FMV also owns 15-bit movie frames: DW7's intro
+             * presents some frames in 15-bit mode, and replacing only the
+             * 24-bit ones made the picture flicker between enhanced and
+             * native. The gate is MDEC activity, so a static menu drawn over
+             * a finished movie never loses its UI. */
+            {
+                int ew = 0, eh = 0;
+                int dlba = cdrom_get_delivered_lba();
+                if (dlba < 0) dlba = cdrom_get_setloc_lba();
+                if (fmv_external_update((uint32_t)dlba,
+                                        mdec_color_decode_count(),
+                                        mdec_color_age_cycles())) {
+                    const uint8_t* bgra = fmv_external_frame(&ew, &eh);
+                    if (bgra && ew > 0 && eh > 0) {
+                        gl_renderer_note_present_depth24(0);
+                        gl_renderer_present_cached(
+                            (const uint32_t*)bgra, ew, eh, 0,
+                            !wide_aspect_cfg ? 1 : 0,
+                            ((uint64_t)fmv_external_generation() << 32) |
+                            (uint64_t)(uint32_t)fmv_external_frame_index());
+                        netplay_note_present();
+                        return ep;
+                    }
+                }
+            }
             if (wide_present) {
                 /* GPU-direct native-wide present: blit the displayed buffer's
                  * wide FBO straight to the window (GPU-side, like the canonical
@@ -11103,7 +11154,8 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
                     gl_renderer_present_cached((const uint32_t*)bgra, ew, eh,
                                               0 /* already upscaled */,
                                               pin_43 ? 1 : 0,
-                                              (uint64_t)fmv_external_frame_index());
+                                              ((uint64_t)fmv_external_generation() << 32) |
+                                              (uint64_t)(uint32_t)fmv_external_frame_index());
                     netplay_note_present();
                     return ep;
                 }
@@ -21910,6 +21962,8 @@ session_reboot:
     load_tuning_config(argv[0]);
     video_reapply_aspect();
     (void)fmv_external_init(exe_dir_from_argv(argv[0]).string().c_str());
+    fmv_external_set_enabled(g_video_fmv_mode != 0);
+    fmv_external_set_interp(g_video_fmv_mode == 2);
     /* Optional user gamepad DB for pads outside SDL's built-in map. SDL3 ships
      * mappings for Xbox (One/Series), PS4/PS5 DualShock/DualSense, Switch Pro /
      * Joy-Con, Wii U Pro, Steam Controller/Deck and more; a gamecontrollerdb.txt

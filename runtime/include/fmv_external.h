@@ -25,6 +25,9 @@ int  fmv_external_available(void);
 /* Player/launcher switch (default on when available). */
 void fmv_external_set_enabled(int on);
 int  fmv_external_enabled(void);
+/* 1 = interpolate the 2x-frame assets (smooth), 0 = native cadence. */
+void fmv_external_set_interp(int on);
+int  fmv_external_interp(void);
 
 /* Per presented frame, while the guest is showing a movie:
  *   lba             - guest SetLoc LBA (cdrom_get_setloc_lba())
@@ -39,6 +42,7 @@ int  fmv_external_update(uint32_t lba, uint64_t colour_decodes,
 const uint8_t* fmv_external_frame(int* w, int* h);
 /* Decoded frame index (monotonic within the stream) for present caching. */
 int64_t fmv_external_frame_index(void);
+uint32_t fmv_external_generation(void);   /* bumps on stream switch/loop */
 int  fmv_external_active(void);
 
 /* One-line status for the debug server / OSD. */
