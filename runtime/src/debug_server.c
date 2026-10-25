@@ -10491,6 +10491,9 @@ static void handle_video_info(int id, const char *json)
     extern void gl_renderer_get_display_aspect(int *num, int *den);
     int asp_n = 4, asp_d = 3;
     gl_renderer_get_display_aspect(&asp_n, &asp_d);
+    extern const char* fmv_external_status(void);
+    extern int fmv_external_available(void);
+    extern int fmv_external_active(void);
     send_fmt("{\"id\":%d,\"ok\":true,\"post_shader\":%d,\"dynamic\":%d,\"level\":%d,\"floor\":%d,"
              "\"alloc_scale\":%d,\"backend\":\"%s\",\"preset\":%d,"
              "\"reference_lines\":%d,\"requested_scale\":%d,\"effective_scale\":%d,\"texture_filter\":%d,"
@@ -10503,7 +10506,8 @@ static void handle_video_info(int id, const char *json)
              "\"display_w\":%u,\"display_h\":%u,\"hr_scale\":%d,\"windowed\":%d,"
              "\"hires_window_x\":%d,\"hires_window_w\":%d,\"hires_fbo_w\":%d,"
              "\"hires_fbo_h\":%d,\"hires_window_grows\":%d,\"hires_window_tiles\":%d,"
-             "\"hires_window_mib\":%d,\"aspect_num\":%d,\"aspect_den\":%d}",
+             "\"hires_window_mib\":%d,\"aspect_num\":%d,\"aspect_den\":%d,\"fmv_external_available\":%d,"
+             "\"fmv_external_active\":%d,\"fmv_external\":\"%s\"}",
              id, gl_renderer_post_shader_loaded(), dyn_on, dyn_level, dyn_floor, gl ? si.alloc_scale : 0,
              gr_backend() == GR_BACKEND_OPENGL ? "opengl"
                  : gr_backend() == GR_BACKEND_VULKAN ? "vulkan" : "software",
@@ -10513,7 +10517,8 @@ static void handle_video_info(int id, const char *json)
              di.width, di.height,
              si.hr_scale, si.windowed, si.window_x, si.window_w, si.window_fbo_w,
              si.window_fbo_h, si.window_grows, si.window_tiles, si.window_mib,
-             asp_n, asp_d);
+             asp_n, asp_d, fmv_external_available(), fmv_external_active(),
+             fmv_external_status());
 }
 
 /* screenshot_wide_hires — the displayed band of the native-wide surface at

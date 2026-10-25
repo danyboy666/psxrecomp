@@ -26,6 +26,8 @@ int mdec_dma_read_ready(void);
 int mdec_recently_active(uint32_t within_frames);
 /* Guest cycles since last colour decode; UINT64_MAX if never / reset. */
 uint64_t mdec_color_age_cycles(void);
+/* Monotonic count of colour decodes since machine reset (FMV frame clock). */
+uint64_t mdec_color_decode_count(void);
 
 typedef struct MDECDebugState {
     uint32_t command;

@@ -26,6 +26,9 @@ extern uint64_t s_frame_count;
  * present rates hash equal. MDEC_NEVER_DECODED = no colour decode yet. */
 #define MDEC_NEVER_DECODED ((uint64_t)0 - 1000u)
 static uint64_t mdec_last_color_decode_cycle = MDEC_NEVER_DECODED;
+/* Monotonic colour-frame count: the enhanced-FMV player's clock. Guest-side
+ * only (reset with the machine); never saved. */
+static uint64_t mdec_color_decode_total = 0;
 
 enum {
     MDEC_CMD_NOP = 0,
@@ -691,6 +694,7 @@ static void execute_decode(void) {
     /* FMV detector: stamp colour (15/24-bit) decodes only — streamed video.
      * The 4/8-bit luma path above is texture decompression, not video. */
     mdec_last_color_decode_cycle = psx_cycle_count;
+    mdec_color_decode_total++;
     trace_event(MDEC_EVT_DECODE_DONE, mdec.output_size);
 }
 
@@ -781,6 +785,8 @@ int mdec_recently_active(uint32_t within_frames) {
     return (psx_cycle_count - mdec_last_color_decode_cycle) <= window;
 }
 
+uint64_t mdec_color_decode_count(void) { return mdec_color_decode_total; }
+
 uint64_t mdec_color_age_cycles(void) {
     if (mdec_last_color_decode_cycle == MDEC_NEVER_DECODED)
         return (uint64_t)0 - 1u;
@@ -797,6 +803,7 @@ void mdec_init(void) {
     /* A rematch resets the guest clock; a stale stamp would make
      * mdec_recently_active lie for the whole next session. */
     mdec_last_color_decode_cycle = MDEC_NEVER_DECODED;
+    mdec_color_decode_total = 0;
     for (int i = 0; i < 64; i++) {
         mdec.y_quant[i] = 1;
         mdec.uv_quant[i] = 1;

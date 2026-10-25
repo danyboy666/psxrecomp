@@ -497,6 +497,7 @@ set(PSXRECOMP_RUNTIME_SOURCES
     ${PSXRECOMP_ROOT}/runtime/src/mod_builtin_hd_textures.c
     ${PSXRECOMP_ROOT}/runtime/src/mod_packages.cpp
     ${PSXRECOMP_ROOT}/runtime/src/mod_media.cpp
+    ${PSXRECOMP_ROOT}/runtime/src/fmv_external.cpp
     ${PSXRECOMP_ROOT}/runtime/src/mod_runtime.cpp
     ${PSXRECOMP_ROOT}/runtime/src/mod_netplay.c
     ${PSXRECOMP_ROOT}/runtime/src/mod_resident.cpp
@@ -1623,6 +1624,48 @@ function(psxrecomp_add_runtime_target target)
         ${PSXRT_EXTRAS_SOURCES}
     )
     target_link_libraries(${target} PRIVATE chdr-static psx_texture_image_decode)
+    if(PSX_EXTERNAL_FMV)
+        if(WIN32)
+            set(_ff_root "${FFMPEG_ROOT}")
+            if(NOT _ff_root AND DEFINED ENV{FFMPEG_ROOT})
+                set(_ff_root "$ENV{FFMPEG_ROOT}")
+            endif()
+            if(NOT _ff_root)
+                message(FATAL_ERROR "PSX_EXTERNAL_FMV=ON needs FFMPEG_ROOT (win64 lgpl-shared build)")
+            endif()
+            set(_ff_inc "${_ff_root}/include")
+            foreach(_l avformat avcodec avutil swscale)
+                find_library(FFMPEG_${_l}_LIB NAMES ${_l}.lib ${_l}
+                             PATHS "${_ff_root}/lib" NO_DEFAULT_PATH)
+                if(NOT FFMPEG_${_l}_LIB)
+                    message(FATAL_ERROR "PSX_EXTERNAL_FMV: ${_l} not found under ${_ff_root}/lib")
+                endif()
+            endforeach()
+            target_include_directories(${target} PRIVATE "${_ff_inc}")
+            target_link_libraries(${target} PRIVATE
+                ${FFMPEG_avformat_LIB} ${FFMPEG_avcodec_LIB}
+                ${FFMPEG_avutil_LIB} ${FFMPEG_swscale_LIB})
+            file(GLOB _ff_dlls "${_ff_root}/bin/av*.dll" "${_ff_root}/bin/sw*.dll")
+            if(_ff_dlls)
+                add_custom_command(TARGET ${target} POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_ff_dlls}
+                            "$<TARGET_FILE_DIR:${target}>"
+                    COMMENT "Copying FFmpeg DLLs next to the runtime")
+            endif()
+            target_compile_definitions(${target} PRIVATE PSX_EXTERNAL_FMV=1)
+        else()
+            find_package(PkgConfig QUIET)
+            if(PkgConfig_FOUND)
+                pkg_check_modules(FFMPEG_LIBS REQUIRED libavformat libavcodec libavutil libswscale)
+                target_include_directories(${target} PRIVATE ${FFMPEG_LIBS_INCLUDE_DIRS})
+                target_link_libraries(${target} PRIVATE ${FFMPEG_LIBS_LIBRARIES})
+                target_compile_definitions(${target} PRIVATE PSX_EXTERNAL_FMV=1)
+            else()
+                message(FATAL_ERROR "PSX_EXTERNAL_FMV=ON needs pkg-config and libav*-dev")
+            endif()
+        endif()
+        message(STATUS "[psx-runtime] enhanced FMV: FFmpeg enabled")
+    endif()
     psxrecomp_sha256_file(${target})
     set(_execution_contract
         "${PSXRECOMP_ROOT}/runtime/src/gte.cpp"

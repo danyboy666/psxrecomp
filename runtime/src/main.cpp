@@ -33,6 +33,8 @@
 #include "psx_cycles.h"
 #include "starvation_ring.h"
 #include "load_accel.h"
+#include "fmv_external.h"
+#include "mdec.h"
 #include "savestate.h"
 #include "psx_rewind.h"
 #include "psx_savestate_menu.h"
@@ -11084,6 +11086,25 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
          * into it instead of smearing whole texels. Measured: the
          * right-edge jump the old comment describes is 0 with filtering on.
          * Set video AA off to get nearest back. */
+        /* Enhanced FMV: the guest still runs its retail STR/MDEC path; if the
+         * manifest matches the active stream, present the upscaled frame
+         * instead. Anything missing falls through to the native present. */
+        {
+            int ew = 0, eh = 0;
+            if (fmv_external_update((uint32_t)cdrom_get_setloc_lba(),
+                                    mdec_color_decode_count(),
+                                    mdec_color_age_cycles())) {
+                const uint8_t* bgra = fmv_external_frame(&ew, &eh);
+                if (bgra && ew > 0 && eh > 0) {
+                    gl_renderer_note_present_depth24(0);
+                    gl_renderer_present((const uint32_t*)bgra, ew, eh,
+                                        0 /* already upscaled: nearest */,
+                                        pin_43 ? 1 : 0, 0);
+                    netplay_note_present();
+                    return ep;
+                }
+            }
+        }
         gl_renderer_set_fmv_filter(g_video_fmv_filter);
         gl_renderer_note_present_depth24(depth24_frame ? 1 : 0);
         gl_renderer_present(sdl_pixel_buf, src_w, src_h,
@@ -21883,6 +21904,7 @@ session_reboot:
     load_input_config(argv[0]);
     load_tuning_config(argv[0]);
     video_reapply_aspect();
+    (void)fmv_external_init(exe_dir_from_argv(argv[0]).string().c_str());
     /* Optional user gamepad DB for pads outside SDL's built-in map. SDL3 ships
      * mappings for Xbox (One/Series), PS4/PS5 DualShock/DualSense, Switch Pro /
      * Joy-Con, Wii U Pro, Steam Controller/Deck and more; a gamecontrollerdb.txt
