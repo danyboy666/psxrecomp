@@ -6724,11 +6724,9 @@ void gl_renderer_present(const uint32_t *pixels, int src_w, int src_h, int linea
      * driver vsync off, the variable CPU upload shifts the swap phase against
      * the panel scan and the picture tears/jumps. Native presents keep the
      * configured interval. */
-    if (s_present_external) {
-        if (!s_ext_vsync) { (void)SDL_GL_SetSwapInterval(1); s_ext_vsync = 1; }
-    } else if (s_ext_vsync) {
-        (void)SDL_GL_SetSwapInterval(s_swap_interval);
-        s_ext_vsync = 0;
+    if (s_present_external && !s_ext_vsync) {
+        (void)SDL_GL_SetSwapInterval(1);
+        s_ext_vsync = 1;
     }
     hold_capture_drawable();
     latency_ring_mark(LAT_SWAP_BEGIN);
@@ -9793,6 +9791,14 @@ static void gl_swap_now(int generated);
 static int  fg_keep_real(void);      /* frame generation */
 static void fg_note_swap(uint64_t ns);
 static void gl_swap_with_osd(void) {
+    /* Driver vsync is enabled only around enhanced-FMV presents (scan phase
+     * stability). Restore the configured interval for every other present
+     * here, in the one place all present paths share: leaving it on made the
+     * wall-clock pacer and vblank fight, adding 4-6 ms to some frames. */
+    if (!s_present_external && s_ext_vsync && s_ctx) {
+        (void)SDL_GL_SetSwapInterval(s_swap_interval);
+        s_ext_vsync = 0;
+    }
     openxr_present_native(); /* Copy guest content before host-only overlays. */
     s_native_surface_pending=0; /* Hold-last/resim cannot reuse a native source. */
 #ifndef PSX_NO_DEBUG_TOOLS
