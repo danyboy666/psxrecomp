@@ -10235,6 +10235,28 @@ static void present_vram_impl(int disp_x, int disp_y, int w, int h, int linear,
         letterbox_rect_aspect(ww, wh, 4, 3, &lx, &ly, &lw, &lh);
     else
         letterbox_rect(ww, wh, &lx, &ly, &lw, &lh);
+    /* PSX_DISP_LOG=1: record display-area / letterbox changes. A game that
+     * moves its display origin (menus often do) shifts the whole picture; this
+     * says by how much and whether the source rect or our fit changed. */
+    {
+        static int last_x = -99999, last_y = -99999, last_w = 0, last_h = 0;
+        static int last_lx = -99999, last_ly = -99999, last_lw = 0, last_lh = 0;
+        static FILE* flog = (FILE*)-1;
+        if (flog == (FILE*)-1) {
+            const char* e = getenv("PSX_DISP_LOG");
+            flog = (e && *e && *e != '0') ? fopen("disp_shift.log", "w") : NULL;
+        }
+        if (flog && (disp_x != last_x || disp_y != last_y || w != last_w ||
+                     h != last_h || lx != last_lx || ly != last_ly ||
+                     lw != last_lw || lh != last_lh)) {
+            fprintf(flog, "frame=%llu src=%d,%d %dx%d fit=%d,%d %dx%d drawable=%dx%d scale=%d\n",
+                    (unsigned long long)s_frame_count, disp_x, disp_y, w, h,
+                    lx, ly, lw, lh, ww, wh, s_out_scale);
+            fflush(flog);
+            last_x = disp_x; last_y = disp_y; last_w = w; last_h = h;
+            last_lx = lx; last_ly = ly; last_lw = lw; last_lh = lh;
+        }
+    }
     /* No short-band adjustment on the 15-bit FBO path: a game's native short
      * display mode (e.g. 216/224-line menus) must fill the rect as before.
      * The FMV band fix lives in the depth24/CPU present paths only. */

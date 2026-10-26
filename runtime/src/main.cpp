@@ -9386,6 +9386,8 @@ static void shortcut_video_apply_preset(int mode)
     save_video_ini();
 }
 
+static void persist_boot_disc(int index_1based);
+
 static void shortcut_menu_activate(void)
 {
     int act = psx_shortcut_menu_action();
@@ -9472,6 +9474,7 @@ static void shortcut_menu_activate(void)
             int next = (cur >= 1 && cur < dc) ? cur + 1 : 1;
             int rc = cdrom_disc_select(next);
             if (rc) {
+                persist_boot_disc(cdrom_disc_selected());
                 host_osd_push("Disc changed", 1500);
             } else {
                 char msg[320];
@@ -11536,6 +11539,24 @@ static void dynres_setup(void) {
 
 /* ---- Live video apply (host_overlay.h P4) ------------------------------- */
 static std::filesystem::path g_overlay_settings_path;  /* settings.toml */
+
+/* Remember which disc to mount at the NEXT boot. The framework already
+ * resolves [disc] selected from settings.toml before mounting, so a player who
+ * moves to Disc 2 in the menu should not have to pass --disc next time. */
+static void persist_boot_disc(int index_1based) {
+    if (g_overlay_settings_path.empty() || index_1based < 1) return;
+    try {
+        PSXRecompV4::UserSettings us =
+            PSXRecompV4::load_user_settings(g_overlay_settings_path);
+        if (us.parse_error) return;
+        us.disc_index = index_1based;
+        us.has_disc_index = true;
+        (void)PSXRecompV4::save_user_settings(g_overlay_settings_path, us);
+    } catch (...) {
+    }
+}
+
+
 static PsxHostVideoSettings g_video_boot;              /* as the session booted */
 static bool g_video_boot_valid = false;
 
@@ -18944,6 +18965,7 @@ int main(int argc, char** argv) {
     /* 1-based selected disc, from settings.toml [disc] selected. Kept at main
      * scope because it round-trips through both launcher entry points. */
     int selected_disc_index = 1;
+    bool boot_disc_index_set = false;
     std::string window_title = PSX_WINDOW_TITLE;
     uint16_t   debug_port    = (uint16_t)DEFAULT_DEBUG_PORT;
     std::string game_name;
@@ -19737,18 +19759,17 @@ int main(int argc, char** argv) {
          * every launch. `path` alone worked before the index existed and must
          * keep working -- a new field may add a way to choose a disc, it may
          * not take away the old one. */
-        if (!game_discs.empty() && us.has_disc_index)
+        if (!game_discs.empty() && us.has_disc_index) {
             selected_disc_index =
                 std::min(std::max(us.disc_index, 1), (int)game_discs.size());
+            boot_disc_index_set = true;
+        }
         if (!disc_override_path && game_discs.size() > 1) {
             if (us.has_disc_index) {
-                const auto sel = resolve_selected_disc(game_discs,
-                                                       selected_disc_index,
-                                                       resolved_disc);
-                /* Never normalize an empty path -- fs::absolute("") is the
-                 * cwd, which would turn "no disc yet" into a bogus mount. */
-                if (!sel.empty())
-                    resolved_disc = normalize_disc_path_for_launch(sel);
+                /* Only record the index here. Paths are resolved after
+                 * resolve_disc_for_runtime() below: at this point the roster
+                 * still holds raw game.toml paths (possibly WSL paths), so a
+                 * sibling lookup against them cannot work. */
             } else {
                 /* Derive the index so the launcher still preselects the right
                  * row and a later save writes a consistent pair. An unknown
@@ -21270,6 +21291,26 @@ int main(int argc, char** argv) {
     if (game_config_path || disc_override_path || !resolved_disc.empty()) {
         resolved_disc = resolve_disc_for_runtime(
             resolved_disc, disc_override_path, game_id, argv[0]);
+        /* Multi-disc boot selection, now that the mounted path is real (the
+         * roster still holds game.toml entries, so resolve the chosen one with
+         * the same WSL/sibling fallbacks as the runtime roster). */
+        if (!disc_override_path && game_discs.size() > 1 && boot_disc_index_set) {
+            const auto sel = resolve_selected_disc(game_discs,
+                                                   selected_disc_index,
+                                                   resolved_disc);
+            if (!sel.empty()) {
+                std::filesystem::path chosen =
+                    resolve_roster_disc(sel, argv[0], resolved_disc);
+                if (!chosen.empty()) {
+                    std::filesystem::path v = resolve_disc_for_runtime(
+                        chosen, nullptr, game_id, argv[0]);
+                    if (!v.empty()) resolved_disc = v;
+                }
+            }
+            std::fprintf(stdout,
+                "psxrecomp: boot disc selected=%d (%s)\n",
+                selected_disc_index, resolved_disc.string().c_str());
+        }
         if (game_config_path && resolved_disc.empty()) {
             std::fprintf(stderr, "psxrecomp: no disc image selected; exiting.\n");
             return 1;
