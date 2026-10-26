@@ -10193,6 +10193,8 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
     /* Debug server: pause gate, poll commands, record frame, check watchpoints. */
     debug_server_wait_if_paused();
     debug_server_poll();
+    /* Card writes are flushed once the transfer ends, not per sector. */
+    if (!sio_card_protocol_active()) memcard_flush_all();
     debug_server_record_frame();
     debug_server_check_watchpoints();
 

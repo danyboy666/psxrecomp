@@ -89,6 +89,9 @@ const char *cdrom_disc_roster_path(int index_1based);
 int  cdrom_disc_select(int index_1based);
 /* Human-readable reason for the last failed cdrom_disc_select(); "" on none. */
 const char *cdrom_disc_last_error(void);
+/* 1 while a transfer is in flight or a CD command just landed (disc-change
+ * safety for automation; the paused in-game menu does not depend on this). */
+int  cdrom_disc_busy(void);
 
 /* TOC of the image currently mounted; 0 when the drive is empty. Two images
  * of a set have different TOCs, so this is how a caller confirms that a disc

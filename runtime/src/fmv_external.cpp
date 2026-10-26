@@ -49,6 +49,7 @@ struct Entry {
     std::string name, file;
     uint32_t lba0 = 0, lba1 = 0;
     int fps = 15, frames = 0, width = 0, height = 0;
+    bool bad = false;   /* decoder refused it this session (no retry storm) */
 };
 
 struct Frame {
@@ -309,6 +310,10 @@ struct State {
     int native_fps = 15;
     int last_index = -1;
     int idle_updates = 0;
+    int out_of_range = 0;   /* presents with the LBA outside every range */
+    int stall_updates = 0;  /* presents without the shown index advancing */
+    int want_now = -1;
+    int shown_now = -1;
     uint32_t last_lba = 0;
     int cand_idx = -1, cand_frames = 0;
     uint64_t cand_base = 0;
@@ -323,7 +328,7 @@ State g;
 
 static const Entry* entry_for_lba(uint32_t lba) {
     for (const auto& e : g.entries)
-        if (lba >= e.lba0 && lba <= e.lba1) return &e;
+        if (!e.bad && lba >= e.lba0 && lba <= e.lba1) return &e;
     return nullptr;
 }
 
@@ -418,6 +423,7 @@ extern "C" int fmv_external_update(uint32_t lba, uint64_t colour_decodes,
     g.last_lba = lba;
     const Entry* e = entry_for_lba(lba);
     if (e) {
+        g.out_of_range = 0;
         const int cand_idx = (int)(e - g.entries.data());
         if (g.active == cand_idx) {
             g.cand_idx = -1; g.cand_frames = 0;
@@ -442,8 +448,9 @@ extern "C" int fmv_external_update(uint32_t lba, uint64_t colour_decodes,
                 g.cand_frames = 0;
                 g.cand_idx = -1;
                 if (!g.dec.open(g.dir + "/" + e->file, e->fps * 2, e->frames * 2)) {
+                    g.entries[cand_idx].bad = true;   /* do not retry this session */
                     g.active = -1;
-                    g.status = "decode failed";
+                    g.status = std::string("decode failed: ") + e->name;
                     return 0;
                 }
                 g.active = cand_idx;
@@ -456,6 +463,20 @@ extern "C" int fmv_external_update(uint32_t lba, uint64_t colour_decodes,
                 std::snprintf(buf, sizeof buf, "playing %s lba=%u", e->name.c_str(), lba);
                 g.status = buf;
             }
+        }
+    } else if (g.active >= 0) {
+        /* The drive is reading something that is not one of our movies (battle
+         * spell effects, overlays, code). Keep the cinematic for a short grace
+         * (brief overlay reads during a movie are normal) but drop it quickly:
+         * a stale stream used to keep overriding the native present, which is
+         * the battle "shiver". */
+        if (++g.out_of_range >= 12) {
+            g.dec.close();
+            g.active = -1;
+            g.last.reset();
+            g.last_index = -1;
+            g.status = "idle";
+            return 0;
         }
     }
     if (g.active < 0) return 0;
@@ -474,11 +495,33 @@ extern "C" int fmv_external_update(uint32_t lba, uint64_t colour_decodes,
     if (want < 0) want = 0;
     const int total = g.entries[idx].frames * 2;
     if (total > 0 && want >= total) want = total - 1;
+    g.want_now = want;
     g.dec.set_want(want);
     auto f = g.dec.get(nullptr, nullptr);
     if (!f) {
         if (!g.last) g.native_fallbacks++;
         return g.last ? 1 : 0;   /* never alternate with the native frame */
+    }
+    /* Stall watchdog: the decoder must keep producing frames the clock wants.
+     * If it falls >30 frames behind for ~1 s of presents, hand the picture back
+     * to the native path instead of freezing on an old frame. */
+    g.shown_now = f->idx;
+    if (f->idx == g.last_index && want > f->idx + 30) {
+        if (++g.stall_updates > 60) {
+            std::fprintf(stderr,
+                "psxrecomp: fmv: decoder stalled on %s (want %d shown %d); "
+                "falling back to native\n",
+                g.entries[idx].name.c_str(), want, f->idx);
+            g.dec.close();
+            g.active = -1;
+            g.last.reset();
+            g.last_index = -1;
+            g.stall_updates = 0;
+            g.status = std::string("stalled: ") + g.entries[idx].name;
+            return 0;
+        }
+    } else {
+        g.stall_updates = 0;
     }
     if (f != g.last || f->idx != g.last_index) {
         g.last = f;          /* shared_ptr keeps the buffer alive */
@@ -500,6 +543,13 @@ extern "C" int64_t fmv_external_frame_index(void) {
 }
 
 extern "C" uint32_t fmv_external_generation(void) { return g.generation; }
+
+extern "C" int fmv_external_want(void) { return g.want_now; }
+extern "C" int fmv_external_shown(void) { return g.shown_now; }
+extern "C" int fmv_external_lag(void) {
+    if (g.want_now < 0 || g.shown_now < 0) return 0;
+    return g.want_now > g.shown_now ? g.want_now - g.shown_now : 0;
+}
 
 extern "C" const uint8_t* fmv_external_frame(int* w, int* h) {
     if (!g.last) return nullptr;

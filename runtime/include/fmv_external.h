@@ -43,6 +43,10 @@ const uint8_t* fmv_external_frame(int* w, int* h);
 /* Decoded frame index (monotonic within the stream) for present caching. */
 int64_t fmv_external_frame_index(void);
 uint32_t fmv_external_generation(void);   /* bumps on stream switch/loop */
+/* Diagnostics: decoder target index, shown index, and their lag. */
+int fmv_external_want(void);
+int fmv_external_shown(void);
+int fmv_external_lag(void);
 int  fmv_external_active(void);
 
 /* One-line status for the debug server / OSD. */

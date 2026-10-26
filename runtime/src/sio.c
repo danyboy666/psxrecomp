@@ -1910,7 +1910,9 @@ static void mc_process_byte(uint8_t tx_byte) {
 
         if (tx_byte == expected && mc_sector < MEMCARD_SECTORS) {
             memcard_write_sector(mc_slot, mc_sector, mc_data);
-            memcard_flush(mc_slot);
+            /* Persisted by the frame loop once the card protocol goes idle:
+             * rewriting the whole 128 KB image per 128-byte sector (hundreds
+             * of times per save) starved audio. */
             mc_checksum = 0x47; /* Good */
         } else if (mc_sector >= MEMCARD_SECTORS) {
             mc_checksum = 0xFF; /* Bad sector */

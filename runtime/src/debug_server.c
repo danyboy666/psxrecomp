@@ -10495,6 +10495,9 @@ static void handle_video_info(int id, const char *json)
     extern int fmv_external_available(void);
     extern int fmv_external_active(void);
     extern uint64_t g_fmv_ext_pres, g_fmv_nat15_pres, g_fmv_natcpu_pres;
+    extern int fmv_external_want(void);
+    extern int fmv_external_shown(void);
+    extern int fmv_external_lag(void);
     send_fmt("{\"id\":%d,\"ok\":true,\"post_shader\":%d,\"dynamic\":%d,\"level\":%d,\"floor\":%d,"
              "\"alloc_scale\":%d,\"backend\":\"%s\",\"preset\":%d,"
              "\"reference_lines\":%d,\"requested_scale\":%d,\"effective_scale\":%d,\"texture_filter\":%d,"
@@ -10509,7 +10512,8 @@ static void handle_video_info(int id, const char *json)
              "\"hires_fbo_h\":%d,\"hires_window_grows\":%d,\"hires_window_tiles\":%d,"
              "\"hires_window_mib\":%d,\"aspect_num\":%d,\"aspect_den\":%d,\"fmv_external_available\":%d,"
              "\"fmv_external_active\":%d,\"fmv_external\":\"%s\","
-             "\"fmv_ext_pres\":%llu,\"fmv_nat15_pres\":%llu,\"fmv_natcpu_pres\":%llu}",
+             "\"fmv_ext_pres\":%llu,\"fmv_nat15_pres\":%llu,\"fmv_natcpu_pres\":%llu,"
+             "\"fmv_want\":%d,\"fmv_shown\":%d,\"fmv_lag\":%d,\"cd_busy\":%d}",
              id, gl_renderer_post_shader_loaded(), dyn_on, dyn_level, dyn_floor, gl ? si.alloc_scale : 0,
              gr_backend() == GR_BACKEND_OPENGL ? "opengl"
                  : gr_backend() == GR_BACKEND_VULKAN ? "vulkan" : "software",
@@ -10523,7 +10527,9 @@ static void handle_video_info(int id, const char *json)
              fmv_external_status(),
              (unsigned long long)g_fmv_ext_pres,
              (unsigned long long)g_fmv_nat15_pres,
-             (unsigned long long)g_fmv_natcpu_pres);
+             (unsigned long long)g_fmv_natcpu_pres,
+             fmv_external_want(), fmv_external_shown(), fmv_external_lag(),
+             cdrom_disc_busy());
 }
 
 /* screenshot_wide_hires — the displayed band of the native-wide surface at
@@ -13937,7 +13943,19 @@ static void handle_disc_select(int id, const char *json)
     /* Any supplied "n" is a select attempt, including an out-of-range one.
      * Only an absent key (0) is a pure query, so a bad index reports the
      * failure instead of passing as a successful read-back. */
-    if (n != 0) ok = cdrom_disc_select(n);
+    if (n != 0) {
+        /* Refuse a swap while the drive is mid-transfer: pulling the disc out
+         * of a running scene transition can strand the guest (black screen).
+         * Automation can override with "force":true. */
+        int force = json_get_int(json, "force", 0);
+        if (!force && cdrom_disc_busy()) {
+            send_fmt("{\"id\":%d,\"ok\":false,\"count\":%d,\"selected\":%d,"
+                     "\"error\":\"disc busy (active read/transition); add force:true to override\"}",
+                     id, count, cdrom_disc_selected());
+            return;
+        }
+        ok = cdrom_disc_select(n);
+    }
 
     /* One buffer, one send: send_fmt terminates a line per call, so emitting
      * the roster incrementally would split the response across lines. */

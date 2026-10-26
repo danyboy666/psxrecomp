@@ -764,6 +764,9 @@ static char s_disc_roster[CDROM_MAX_DISCS][CDROM_DISC_PATH_MAX];
 static int  s_disc_roster_count;
 static int  s_disc_selected;  /* 1-based roster entry mounted; 0 = none */
 static char s_disc_last_error[512];   /* why the last cdrom_disc_select failed */
+/* Guest-cycle stamp of the newest CD command; used to refuse a disc change
+ * while the drive is mid-transfer/transition. */
+static uint64_t s_last_cmd_cycle;
 
 static uint8_t last_valid_subq[12];
 static int last_valid_subq_available;
@@ -2074,6 +2077,7 @@ static int pause_complete_delay_cycles(void) {
 }
 
 static void exec_command(uint8_t cmd) {
+    s_last_cmd_cycle = psx_cycle_count;
 #if !defined(PSX_NO_DEBUG_TOOLS) && !defined(_WIN32)
     /* Self-stop trap: PSX_CD_TRAP_CMD=<byte> makes the process SIGSTOP
      * itself the moment that CD command dispatches, so a debugger can
@@ -3627,6 +3631,18 @@ int cdrom_mounted_track_count(void) {
 int cdrom_disc_selected(void) { return s_disc_selected; }
 
 const char *cdrom_disc_last_error(void) { return s_disc_last_error; }
+
+/* 1 while a transfer is in flight or a command landed recently. A disc swap
+ * under a running title can strand a scene transition (black screen), so the
+ * debug/automation path refuses unless explicitly forced. */
+int cdrom_disc_busy(void) {
+    if (reading) return 1;
+    if (pending.pending) return 1;
+    if (s_last_cmd_cycle &&
+        psx_cycle_count - s_last_cmd_cycle < (33868800ull / 2ull))
+        return 1;
+    return 0;
+}
 
 const char *cdrom_disc_roster_path(int index_1based) {
     if (index_1based < 1 || index_1based > s_disc_roster_count) return NULL;
