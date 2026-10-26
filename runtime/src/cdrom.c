@@ -763,6 +763,7 @@ static void* iso_handle = NULL;
 static char s_disc_roster[CDROM_MAX_DISCS][CDROM_DISC_PATH_MAX];
 static int  s_disc_roster_count;
 static int  s_disc_selected;  /* 1-based roster entry mounted; 0 = none */
+static char s_disc_last_error[512];   /* why the last cdrom_disc_select failed */
 
 static uint8_t last_valid_subq[12];
 static int last_valid_subq_available;
@@ -3625,6 +3626,8 @@ int cdrom_mounted_track_count(void) {
 
 int cdrom_disc_selected(void) { return s_disc_selected; }
 
+const char *cdrom_disc_last_error(void) { return s_disc_last_error; }
+
 const char *cdrom_disc_roster_path(int index_1based) {
     if (index_1based < 1 || index_1based > s_disc_roster_count) return NULL;
     return s_disc_roster[index_1based - 1];
@@ -3642,7 +3645,41 @@ const char *cdrom_disc_roster_path(int index_1based) {
  * would see from an empty drive. */
 int cdrom_disc_select(int index_1based) {
     const char *path = cdrom_disc_roster_path(index_1based);
-    if (!path || !path[0]) return 0;
+    s_disc_last_error[0] = '\0';
+    if (!path || !path[0]) {
+        snprintf(s_disc_last_error, sizeof(s_disc_last_error),
+                 "no such disc in the roster");
+        return 0;
+    }
+
+    /* Open the replacement BEFORE touching the mounted image: a failed swap
+     * must leave the current disc playable, not an empty tray. */
+    void *next_handle = iso_open(path);
+    if (!next_handle) {
+        /* The roster may name a container the mounted disc already provides
+         * under another extension (.cue beside .iso, etc.). Try the sibling
+         * extensions in the same directory before giving up. */
+        static const char *const k_alts[] = { ".cue", ".iso", ".bin", ".chd" };
+        char cand[1024];
+        const char *dot = strrchr(path, '.');
+        size_t stem = dot ? (size_t)(dot - path) : strlen(path);
+        for (size_t i = 0; i < sizeof(k_alts) / sizeof(k_alts[0]) && !next_handle; i++) {
+            if (dot && !strcmp(dot, k_alts[i])) continue;
+            if (stem + strlen(k_alts[i]) + 1 >= sizeof(cand)) break;
+            memcpy(cand, path, stem);
+            cand[stem] = '\0';
+            strncat(cand, k_alts[i], sizeof(cand) - strlen(cand) - 1);
+            next_handle = iso_open(cand);
+            if (next_handle) break;
+        }
+        if (!next_handle) {
+            snprintf(s_disc_last_error, sizeof(s_disc_last_error),
+                     "cannot open %s", path);
+            fprintf(stderr, "psxrecomp: disc %d swap failed: cannot open %s\n",
+                         index_1based, path);
+            return 0;   /* current tray/media state untouched */
+        }
+    }
 
     begin_tray_open_cycle();
 
@@ -3650,11 +3687,7 @@ int cdrom_disc_select(int index_1based) {
         iso_close(iso_handle);
         iso_handle = NULL;
     }
-    iso_handle = iso_open(path);
-    if (!iso_handle) {
-        s_disc_selected = 0;
-        return 0;
-    }
+    iso_handle = next_handle;
 
     last_valid_subq_available = 0;
     subq_replacements_active = iso_has_subq_replacements(iso_handle);

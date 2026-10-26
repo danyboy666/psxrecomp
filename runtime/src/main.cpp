@@ -3174,6 +3174,50 @@ static bool validate_disc_for_launch(const std::filesystem::path& path,
     return true;
 }
 
+/* Resolve one game.toml roster entry the way BOOT resolves the disc. The raw
+ * entries are authored on the build host, which can be WSL ("/mnt/c/...")
+ * while the running title is a Windows binary; boot tolerates that by falling
+ * back to disc.cfg, but the roster used to register the raw string and every
+ * swap then failed on a path Windows cannot open. */
+static std::filesystem::path normalize_disc_path_for_launch(const std::filesystem::path& path);
+
+static std::filesystem::path resolve_roster_disc(const std::filesystem::path& entry,
+                                                 const char* argv0,
+                                                 const std::filesystem::path& mounted) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (entry.empty()) return {};
+    auto usable = [](const fs::path& p) {
+        std::error_code e;
+        return !p.empty() && fs::exists(p, e);
+    };
+    if (usable(entry)) return normalize_disc_path_for_launch(entry);
+
+    fs::path r = resolve_existing_runtime_path(entry.string().c_str(), argv0);
+    if (usable(r)) return normalize_disc_path_for_launch(r);
+
+    /* /mnt/<drive>/... -> <DRIVE>:/... (WSL-authored config on a Win32 host) */
+    const std::string es = entry.generic_string();
+    if (es.size() > 6 && es.rfind("/mnt/", 0) == 0 && es[5] >= 'a' && es[5] <= 'z' && es[6] == '/') {
+        fs::path win;
+        win = std::string(1, (char)(es[5] - 32)) + ":" + es.substr(6);
+        if (usable(win)) return normalize_disc_path_for_launch(win);
+    }
+
+    /* Same folder as the disc that actually mounted (this project keeps both
+     * discs beside each other), then an extension swap on that stem. */
+    if (!mounted.empty()) {
+        fs::path beside = mounted.parent_path() / entry.filename();
+        if (usable(beside)) return normalize_disc_path_for_launch(beside);
+        static const char* const k_ext[] = { ".cue", ".iso", ".bin", ".chd" };
+        for (const char* ext : k_ext) {
+            fs::path cand = mounted.parent_path() / (entry.stem().string() + ext);
+            if (usable(cand)) return normalize_disc_path_for_launch(cand);
+        }
+    }
+    return {};
+}
+
 static std::filesystem::path normalize_disc_path_for_launch(const std::filesystem::path& path) {
     // Keep the resolver's mount path so a usable CUE retains its track map.
     return PSXRecompV4::resolve_disc_path(path).mount;
@@ -9014,8 +9058,15 @@ static void shortcut_build_rows(int page)
         {
             static char discval[32];
             int dc = cdrom_disc_roster_count();
-            if (dc > 1) std::snprintf(discval, sizeof(discval), "DISC %d/%d", cdrom_disc_selected(), dc);
-            else        std::snprintf(discval, sizeof(discval), "SINGLE DISC");
+            int cur = cdrom_disc_selected();
+            if (dc > 1) {
+                if (cur >= 1 && cur <= dc)
+                    std::snprintf(discval, sizeof(discval), "DISC %d/%d", cur, dc);
+                else
+                    std::snprintf(discval, sizeof(discval), "NO DISC");
+            } else {
+                std::snprintf(discval, sizeof(discval), "SINGLE DISC");
+            }
             rows[n++] = { "CHANGE DISC", discval, PSM_ACT_DISC, dc > 1 };
         }
         rows[n++] = { "PERFORMANCE...",      NULL, PSM_ACT_PAGE_PERF, 1 };
@@ -9050,10 +9101,23 @@ static void shortcut_build_rows(int page)
         const char *p0 = NULL, *p1 = NULL;
         (void)memcard_debug_info(0, &p0, NULL, NULL, NULL);
         (void)memcard_debug_info(1, &p1, NULL, NULL, NULL);
+        /* The menu font has no backslash glyph; show separators as '/' so the
+         * (tail-ellipsized) path stays readable. */
+        static char mc0[512], mc1[512];
+        auto mc_path = [](const char *src, char *dst, size_t cap) {
+            size_t j = 0;
+            if (dst && cap) dst[0] = '\0';
+            if (!src || !dst || cap < 2) return;
+            for (size_t i = 0; src[i] && j + 1 < cap; ++i)
+                dst[j++] = (src[i] == '\\') ? '/' : src[i];
+            dst[j] = '\0';
+        };
+        mc_path(p0, mc0, sizeof(mc0));
+        mc_path(p1, mc1, sizeof(mc1));
         psx_shortcut_menu_set_title("MEMORY CARDS");
         psx_shortcut_menu_set_page_tag("SLOT 1/2");
-        rows[n++] = { "CARD 1 (SLOT 1)", p0 ? p0 : "", PSM_ACT_NONE, 0 };
-        rows[n++] = { "CARD 2 (SLOT 2)", p1 ? p1 : "", PSM_ACT_NONE, 0 };
+        rows[n++] = { "CARD 1 (SLOT 1)", mc0, PSM_ACT_NONE, 0 };
+        rows[n++] = { "CARD 2 (SLOT 2)", mc1, PSM_ACT_NONE, 0 };
         rows[n++] = { "FORMAT CARD 1", NULL, PSM_ACT_MC_FORMAT1, 1 };
         rows[n++] = { "FORMAT CARD 2", NULL, PSM_ACT_MC_FORMAT2, 1 };
         rows[n++] = { "IMPORT CARD 1 (.MCD)...", NULL, PSM_ACT_MC_IMPORT1, 1 };
@@ -9405,9 +9469,17 @@ static void shortcut_menu_activate(void)
         int dc = cdrom_disc_roster_count();
         if (dc > 1) {
             int cur = cdrom_disc_selected();
-            int next = (cur >= dc) ? 1 : cur + 1;
+            int next = (cur >= 1 && cur < dc) ? cur + 1 : 1;
             int rc = cdrom_disc_select(next);
-            host_osd_push(rc == 0 ? "Disc changed" : "Disc change unavailable", 1500);
+            if (rc) {
+                host_osd_push("Disc changed", 1500);
+            } else {
+                char msg[320];
+                std::snprintf(msg, sizeof(msg), "Disc %d: %s", next,
+                              cdrom_disc_last_error()[0] ? cdrom_disc_last_error()
+                                                         : "cannot change disc");
+                host_osd_push(msg, 2200);
+            }
             shortcut_build_rows(PSM_PAGE_GAME);
         }
         break;
@@ -21761,8 +21833,20 @@ session_reboot:
         std::vector<const char*> roster;
         roster_storage.reserve(game_discs.size());
         roster.reserve(game_discs.size());
-        for (const auto& d : game_discs)
-            roster_storage.push_back(normalize_disc_path_for_launch(d).string());
+        const std::filesystem::path mounted_path(disc_path_str);
+        for (size_t i = 0; i < game_discs.size(); ++i) {
+            std::filesystem::path resolved =
+                resolve_roster_disc(game_discs[i], argv[0], mounted_path);
+            if (resolved.empty()) {
+                /* Keep the slot so disc numbering stays stable, but say why a
+                 * swap to it will fail instead of registering it silently. */
+                resolved = normalize_disc_path_for_launch(game_discs[i]);
+                std::fprintf(stderr,
+                    "psxrecomp: disc %d roster image not found: %s\n",
+                    (int)i + 1, resolved.string().c_str());
+            }
+            roster_storage.push_back(resolved.string());
+        }
         for (const auto& s : roster_storage) roster.push_back(s.c_str());
         const int mounted = roster_index_for_disc(game_discs, disc_path_str);
         cdrom_disc_roster_set(roster.data(), (int)roster.size(),

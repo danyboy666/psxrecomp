@@ -174,6 +174,28 @@ static void draw_text_clip(uint32_t *d, int x, int y, const char *s,
     }
 }
 
+/* Fit a right-aligned value into `maxw` pixels. Values can be full filesystem
+ * paths (MEMORY CARDS); show the tail so the file name stays readable and the
+ * text never spills out of the card. UI font is 8-px monospace, ASCII only. */
+static void draw_value_fitted(uint32_t *d, int x, int y, const char *s,
+                              uint32_t col, int maxw)
+{
+    if (!s || maxw <= 0) return;
+    const int max_chars = maxw / 8;
+    if (max_chars <= 0) return;
+    const int n = (int)strlen(s);
+    if (n <= max_chars) { draw_text(d, x, y, s, col, 1); return; }
+    if (max_chars <= 3) {
+        draw_text_clip(d, x, y, s + (n - max_chars), col, 1, max_chars * 8);
+        return;
+    }
+    char buf[600];
+    int keep = max_chars - 3;
+    if (keep > (int)sizeof(buf) - 4) keep = (int)sizeof(buf) - 4;
+    snprintf(buf, sizeof(buf), "...%s", s + n - keep);
+    draw_text_clip(d, x, y, buf, col, 1, max_chars * 8);
+}
+
 /* ---- state ---- */
 int psx_shortcut_menu_category(void)
 {
@@ -356,8 +378,16 @@ static void rasterize_panel(void)
         draw_text(s_panel, CONT_X + (sel ? 16 : 14), y + (row_h - 8) / 2, r->label, fg, 1);
 
         if (r->value && r->value[0]) {
+            /* Keep the value inside the card: it must start after the label
+             * plus a gap. Long values (memcard paths) are tail-ellipsized. */
+            const int label_x = CONT_X + (sel ? 16 : 14);
+            const int label_r = label_x + text_w(r->label, 1) + 12;
+            int max_vw = (CONT_X + CONT_W - 12 - 8) - label_r;
+            if (max_vw < 24) max_vw = 24;
             int vw = text_w(r->value, 1);
+            if (vw > max_vw) vw = max_vw;
             int px = CONT_X + CONT_W - 12 - vw - 8;
+            if (px < label_r) px = label_r;
             int tcol = PSM_C_VALUE;
             if (sel) tcol = PSM_C_PRIMARY;
             if (toggle_style(r->value)) tcol = sel ? PSM_C_TERTIARY : 0xFF9BE7C4u;
@@ -366,7 +396,8 @@ static void rasterize_panel(void)
             if (row_h >= 22) {
                 fill_round(s_panel, px - 4, y + (row_h - 14) / 2, vw + 12, 14, 6, 0x401C1F29u);
             }
-            draw_text(s_panel, px + 2, y + (row_h - 8) / 2, r->value, tcol, 1);
+            draw_value_fitted(s_panel, px + 2, y + (row_h - 8) / 2, r->value,
+                              tcol, max_vw);
         }
     }
 
