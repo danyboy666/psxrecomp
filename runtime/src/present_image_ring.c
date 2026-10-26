@@ -21,7 +21,11 @@ static int s_frozen = 0;
 static int ring_ready(void) {
     if (s_enabled < 0) {
         const char *e = getenv("PSX_PRESENT_IMAGE_RING");
-        s_enabled = (!e || !*e || *e != '0') ? 1 : 0;
+        /* Debug-only image ring: opt-in (PSX_PRESENT_IMAGE_RING=1). It blits
+         * the full drawable and reads it back on every present, which costs
+         * several ms of GPU time at 1440p and pushed frames past the 60 Hz
+         * deadline (visible stutter). */
+        s_enabled = (e && *e && *e != '0') ? 1 : 0;
     }
     if (!s_enabled) return 0;
     if (!s_pixels) {

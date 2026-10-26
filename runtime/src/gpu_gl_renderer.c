@@ -1288,9 +1288,17 @@ static void hold_ensure_tex(int w, int h) {
 
 /* Snapshot the just-drawn default backbuffer (letterbox + content) before Swap.
  * Hold-last can then redraw this exact image without touching guest VRAM. */
+/* Hold-last supports the pause/rewind presentation. It only needs a recent
+ * frame, so capture every 4th present: glCopyTexSubImage2D of the full
+ * drawable (2560x1440 = 14 MB) synchronises the GL pipeline and cost several
+ * ms per frame, which is what starved the 60 Hz budget. A pause shows a frame
+ * at most ~66 ms old, invisible for a frozen image. */
 static void hold_capture_drawable(void) {
     int ww = 0, wh = 0;
+    static unsigned hold_phase;
     if (!s_ctx || !s_win)
+        return;
+    if ((hold_phase++ & 3u) != 0u)
         return;
     SDL_GL_GetDrawableSize(s_win, &ww, &wh);
     if (ww < 1 || wh < 1)
