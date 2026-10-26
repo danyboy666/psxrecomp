@@ -8875,6 +8875,10 @@ static void shortcut_video_restore_defaults(void)
  * Category menu: GAME / VIDEO / CONTROLLER, each a page of rows. The module
  * (psx_shortcut_menu.c) only renders; every action and page lives here so the
  * runtime APIs (video, controller, keybinds, disc, memcard) are in one place. */
+uint64_t g_fmv_ext_pres = 0, g_fmv_nat15_pres = 0, g_fmv_natcpu_pres = 0;
+/* Present each decoded movie frame once; repeated swaps of an unchanged image
+ * at 60 Hz on a 165 Hz scan drift the swap phase (tearing/jumping). */
+static uint64_t s_fmv_last_token = ~0ull;
 static int   shortcut_menu_open = 0;
 static int   shortcut_menu_ignore_toggle_release = 0;
 static SDL_Keycode shortcut_menu_open_key = 0;
@@ -10902,16 +10906,23 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
                                         mdec_color_age_cycles())) {
                     const uint8_t* bgra = fmv_external_frame(&ew, &eh);
                     if (bgra && ew > 0 && eh > 0) {
-                        gl_renderer_note_present_depth24(0);
-                        gl_renderer_present_cached(
-                            (const uint32_t*)bgra, ew, eh, 0,
-                            !wide_aspect_cfg ? 1 : 0,
+                        const uint64_t tok =
                             ((uint64_t)fmv_external_generation() << 32) |
-                            (uint64_t)(uint32_t)fmv_external_frame_index());
+                            (uint64_t)(uint32_t)fmv_external_frame_index();
+                        if (tok != s_fmv_last_token) {
+                            s_fmv_last_token = tok;
+                            gl_renderer_note_present_depth24(0);
+                            gl_renderer_present_cached(
+                                (const uint32_t*)bgra, ew, eh, 0,
+                                !wide_aspect_cfg ? 1 : 0, tok);
+                            g_fmv_ext_pres++;
+                        }
                         gl_renderer_note_external_present();
                         netplay_note_present();
                         return ep;
                     }
+                } else {
+                    s_fmv_last_token = ~0ull;
                 }
             }
             if (wide_present) {
@@ -10930,6 +10941,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
                     return ep;
                 }
             } else {
+                if (fmv_external_active()) g_fmv_nat15_pres++;
                 gl_renderer_present_vram((int)di.display_x, (int)di.display_y,
                                          (int)present_w, (int)h, g_video_aa ? 1 : 0,
                                          (!wide_aspect_cfg && (fmv_frame || nw_pin)) ? 1 : 0);
@@ -11151,19 +11163,27 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
                                     mdec_color_age_cycles())) {
                 const uint8_t* bgra = fmv_external_frame(&ew, &eh);
                 if (bgra && ew > 0 && eh > 0) {
-                    gl_renderer_note_present_depth24(0);
-                    gl_renderer_present_cached((const uint32_t*)bgra, ew, eh,
-                                              0 /* already upscaled */,
-                                              pin_43 ? 1 : 0,
-                                              ((uint64_t)fmv_external_generation() << 32) |
-                                              (uint64_t)(uint32_t)fmv_external_frame_index());
+                    const uint64_t tok =
+                        ((uint64_t)fmv_external_generation() << 32) |
+                        (uint64_t)(uint32_t)fmv_external_frame_index();
+                    if (tok != s_fmv_last_token) {
+                        s_fmv_last_token = tok;
+                        gl_renderer_note_present_depth24(0);
+                        gl_renderer_present_cached((const uint32_t*)bgra, ew, eh,
+                                                  0 /* already upscaled */,
+                                                  pin_43 ? 1 : 0, tok);
+                        g_fmv_ext_pres++;
+                    }
                     gl_renderer_note_external_present();
                     netplay_note_present();
                     return ep;
                 }
+            } else {
+                s_fmv_last_token = ~0ull;
             }
             }
         }
+        if (fmv_external_active()) g_fmv_natcpu_pres++;
         gl_renderer_set_fmv_filter(g_video_fmv_filter);
         gl_renderer_note_present_depth24(depth24_frame ? 1 : 0);
         gl_renderer_present(sdl_pixel_buf, src_w, src_h,
