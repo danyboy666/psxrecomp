@@ -9697,6 +9697,21 @@ static void shortcut_menu_toggle(SDL_Keycode opened_by_key)
     psx_shortcut_menu_set_open(1);
 }
 
+/* Debug-only driver for the shortcut menu (validation/A-B without SDL input
+ * injection, which SDL3 can drop for an unfocused window). */
+extern "C" int psx_debug_shortcut_menu(int cmd, int page) {
+    if (cmd == 1) {                     /* open */
+        if (!shortcut_menu_open) shortcut_menu_toggle((SDL_Keycode)0);
+    } else if (cmd == 0) {              /* close */
+        if (shortcut_menu_open) shortcut_menu_close();
+    } else if (cmd == 2 && page >= 0) { /* set page */
+        if (!shortcut_menu_open) shortcut_menu_toggle((SDL_Keycode)0);
+        psx_shortcut_menu_set_page(page);
+        shortcut_build_rows(page);
+    }
+    return shortcut_menu_open;
+}
+
 /* Escape / B / the BACK row always navigates one level up (never activates the
  * selected row, which on the remap pages would start a rebind). */
 static void shortcut_menu_back(void)
@@ -22111,6 +22126,8 @@ session_reboot:
     load_tuning_config(argv[0]);
     video_reapply_aspect();
     (void)fmv_external_init(exe_dir_from_argv(argv[0]).string().c_str());
+    psx_shortcut_menu_init((exe_dir_from_argv(argv[0]) / "assets" / "menu")
+                               .string().c_str());
     fmv_external_set_enabled(g_video_fmv_mode != 0);
     fmv_external_set_interp(g_video_fmv_mode == 2);
     /* Optional user gamepad DB for pads outside SDL's built-in map. SDL3 ships

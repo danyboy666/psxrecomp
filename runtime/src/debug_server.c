@@ -9297,6 +9297,20 @@ static void handle_menu_host(int id, const char *json)
     send_fmt("{\"id\":%d,\"ok\":true,%s}", id, body);
 }
 
+/* shortcut_menu [open=<0|1|2>] [page=<n>] -> open/close/set-page + status.
+ * Debug-only validation hook; the normal F1 path is untouched. */
+extern int psx_debug_shortcut_menu(int cmd, int page);
+extern int psx_shortcut_menu_page(void);
+static void handle_shortcut_menu(int id, const char *json)
+{
+    int open = json_get_int(json, "open", -1);
+    int page = json_get_int(json, "page", -1);
+    int cmd = (open == 1) ? 1 : (open == 0) ? 0 : (page >= 0) ? 2 : 3;
+    int is_open = psx_debug_shortcut_menu(cmd, page);
+    send_fmt("{\"id\":%d,\"ok\":true,\"open\":%d,\"page\":%d}",
+             id, is_open ? 1 : 0, psx_shortcut_menu_page());
+}
+
 /* host_key name=<SDL scancode name> down=<1|0> (both when omitted). */
 extern int psx_debug_push_host_key(const char *name, int down);
 static void handle_host_key(int id, const char *json)
@@ -16014,6 +16028,7 @@ static const CmdEntry s_commands[] = {
     { "debug_key",         handle_debug_key },
     { "host_pause",        handle_host_pause },
     { "host_key",          handle_host_key },
+    { "shortcut_menu", handle_shortcut_menu },
     { "menu_host",         handle_menu_host },
     { "host_mouse",        handle_host_mouse },
     { "scanline",          handle_scanline },

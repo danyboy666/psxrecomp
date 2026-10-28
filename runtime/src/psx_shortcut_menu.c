@@ -10,6 +10,11 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#include <math.h>
+
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "../third_party/stb_truetype.h"
 
 #define PSM_W 640
 #define PSM_H 480
@@ -70,7 +75,9 @@ static int      s_open;
 static int      s_page;
 static int      s_selected;
 static int      s_dirty = 1;
-static uint32_t s_panel[PSM_W * PSM_H];
+static uint32_t *s_panel;            /* legacy: 640x480, modern: window-sized */
+static int       s_pw, s_ph;         /* current buffer size */
+static int       s_view_w, s_view_h; /* requested window size */
 
 static char     s_title[PSM_TITLE_MAX];
 static char     s_tag[48];
@@ -200,7 +207,7 @@ static void draw_value_fitted(uint32_t *d, int x, int y, const char *s,
 int psx_shortcut_menu_category(void)
 {
     switch (s_page) {
-    case PSM_PAGE_VIDEO: return 1;
+    case PSM_PAGE_VIDEO: case PSM_PAGE_PERF: return 1;
     case PSM_PAGE_CONTROLLER: case PSM_PAGE_KEYS: case PSM_PAGE_PADKEYS: return 2;
     default: return 0;
     }
@@ -307,7 +314,7 @@ static void draw_nav_item(uint32_t *d, int y, const char *label, char icon,
     }
 }
 
-static void rasterize_panel(void)
+static void rasterize_panel_legacy(void)
 {
     int i, cat = psx_shortcut_menu_category();
     int row_h, gap, block, y0;
@@ -416,6 +423,630 @@ static void rasterize_panel(void)
     s_dirty = 0;
 }
 
+
+/* ====================================================================== */
+/* Modern-UI renderer (fonts via stb_truetype, ported metrics/palette)    */
+/* ====================================================================== */
+
+typedef struct {
+    unsigned char *data;
+    stbtt_fontinfo info;
+    int ok;
+} UiFont;
+
+enum { UI_SANS_R, UI_SANS_SB, UI_MONO_R, UI_MONO_B, UI_ICON, UI_FONT_COUNT };
+
+static UiFont s_ui_font[UI_FONT_COUNT];
+static int    s_ui_ready;
+static char   s_asset_dir[512];
+static unsigned char *s_cover_rgba;   /* optional assets/menu/cover.* (BYOD) */
+static int    s_cover_w, s_cover_h;
+int psx_menu_cover_load(const char *path, unsigned char **out, int *w, int *h);
+
+/* Palette (Material-3 dark, sampled from Modern-UI-main). */
+#define UI_C_SCRIM     0xE80F131C
+#define UI_C_SIDEBAR   0xFF141822
+#define UI_C_CARD      0xF2181B25
+#define UI_C_CARD_HI   0xFF1C1F29
+#define UI_C_ELEV      0xFF262A34
+#define UI_C_BORDER    0x663B494B
+#define UI_C_BORDER_HI 0x9A3B494B
+#define UI_C_TEXT      0xFFDFE2EF
+#define UI_C_MUTED     0xFF849495
+#define UI_C_DIM       0xFF5B6869
+#define UI_C_CYAN      0xFF00F0FF
+#define UI_C_CYAN_SOFT 0xFF7DF4FF
+#define UI_C_SEL_FILL  0x2600F0FF
+#define UI_C_SEL_BORDER 0xFF00F0FF
+#define UI_C_TEAL      0xFF6FFBBE
+#define UI_C_PURPLE    0xFFD0BCFF
+#define UI_C_TRACK     0xFF31353F
+#define UI_C_BAD       0xFFFFB4AB
+
+static int ui_load_font(UiFont *f, const char *path) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return 0;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return 0; }
+    long n = ftell(fp);
+    if (n <= 0) { fclose(fp); return 0; }
+    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return 0; }
+    f->data = (unsigned char *)malloc((size_t)n);
+    if (!f->data) { fclose(fp); return 0; }
+    if (fread(f->data, 1, (size_t)n, fp) != (size_t)n) {
+        free(f->data); f->data = NULL; fclose(fp); return 0;
+    }
+    fclose(fp);
+    int off = stbtt_GetFontOffsetForIndex(f->data, 0);
+    f->ok = off >= 0 && stbtt_InitFont(&f->info, f->data, off);
+    return f->ok;
+}
+
+void psx_shortcut_menu_init(const char *asset_dir) {
+    if (s_ui_ready) return;
+    snprintf(s_asset_dir, sizeof(s_asset_dir), "%s", asset_dir ? asset_dir : "");
+    if (!s_asset_dir[0]) return;
+    char p[640];
+    struct { int idx; const char *file; } files[UI_FONT_COUNT] = {
+        { UI_SANS_R,  "Inter-Regular.ttf" },
+        { UI_SANS_SB, "Inter-SemiBold.ttf" },
+        { UI_MONO_R,  "JetBrainsMono-Regular.ttf" },
+        { UI_MONO_B,  "JetBrainsMono-Bold.ttf" },
+        { UI_ICON,    "MaterialSymbolsOutlined-subset.ttf" },
+    };
+    int loaded = 0;
+    for (int i = 0; i < UI_FONT_COUNT; i++) {
+        snprintf(p, sizeof(p), "%s/%s", s_asset_dir, files[i].file);
+        if (ui_load_font(&s_ui_font[files[i].idx], p)) loaded++;
+    }
+    s_ui_ready = loaded == UI_FONT_COUNT;
+    if (!s_ui_ready)
+        fprintf(stderr, "psxrecomp: menu fonts missing under %s (%d/%d); "
+                        "using the legacy menu renderer\n",
+                s_asset_dir, loaded, UI_FONT_COUNT);
+    /* Optional box art (never shipped: game art is BYOD). */
+    static const char *const covers[] = {
+        "cover.png", "cover.jpg", "cover.jpeg"
+    };
+    for (size_t i = 0; i < sizeof(covers) / sizeof(covers[0]) && !s_cover_rgba; i++) {
+        snprintf(p, sizeof(p), "%s/%s", s_asset_dir, covers[i]);
+        if (psx_menu_cover_load(p, &s_cover_rgba, &s_cover_w, &s_cover_h)) {
+            fprintf(stdout, "psxrecomp: menu cover art %s (%dx%d)\n",
+                    covers[i], s_cover_w, s_cover_h);
+        }
+    }
+}
+
+void psx_shortcut_menu_set_viewport(int w, int h) {
+    if (w < 320 || h < 240) return;
+    if (w == s_view_w && h == s_view_h) return;
+    s_view_w = w;
+    s_view_h = h;
+    s_dirty = 1;
+}
+
+/* ---------- primitives (source-over, alpha aware) ---------- */
+static void ui_blend(int x, int y, uint32_t c) {
+    if (x < 0 || y < 0 || x >= s_pw || y >= s_ph) return;
+    unsigned sa = (c >> 24) & 0xFFu;
+    if (!sa) return;
+    uint32_t *d = &s_panel[y * s_pw + x];
+    uint32_t dst = *d;
+    unsigned da = (dst >> 24) & 0xFFu;
+    unsigned inv = 255u - sa;
+    unsigned r = (((c >> 16) & 0xFFu) * sa + ((dst >> 16) & 0xFFu) * inv) / 255u;
+    unsigned g = (((c >> 8) & 0xFFu) * sa + ((dst >> 8) & 0xFFu) * inv) / 255u;
+    unsigned b = ((c & 0xFFu) * sa + (dst & 0xFFu) * inv) / 255u;
+    unsigned oa = sa + da * inv / 255u;
+    *d = (oa << 24) | (r << 16) | (g << 8) | b;
+}
+
+static void ui_rect(int x, int y, int w, int h, uint32_t col) {
+    if (w <= 0 || h <= 0) return;
+    int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    int x1 = x + w > s_pw ? s_pw : x + w;
+    int y1 = y + h > s_ph ? s_ph : y + h;
+    for (int yy = y0; yy < y1; yy++)
+        for (int xx = x0; xx < x1; xx++) ui_blend(xx, yy, col);
+}
+
+/* Rounded rect with 1px analytic anti-aliasing. radius<0 => pill. */
+static void ui_round_rect(int x, int y, int w, int h, int r, uint32_t col) {
+    if (w <= 0 || h <= 0) return;
+    if (r < 0) r = (w < h ? w : h) / 2;
+    if (r > w / 2) r = w / 2;
+    if (r > h / 2) r = h / 2;
+    float cx = (float)x + (float)w * 0.5f;
+    float cy = (float)y + (float)h * 0.5f;
+    float hx = (float)w * 0.5f - (float)r;
+    float hy = (float)h * 0.5f - (float)r;
+    for (int yy = y; yy < y + h; yy++) {
+        for (int xx = x; xx < x + w; xx++) {
+            float dx = fabsf((float)xx + 0.5f - cx) - hx;
+            float dy = fabsf((float)yy + 0.5f - cy) - hy;
+            if (dx < 0.f) dx = 0.f;
+            if (dy < 0.f) dy = 0.f;
+            float d = sqrtf(dx * dx + dy * dy) - (float)r;
+            float cov = 0.5f - d;
+            if (cov <= 0.f) continue;
+            if (cov > 1.f) cov = 1.f;
+            unsigned a = (unsigned)((float)((col >> 24) & 0xFFu) * cov);
+            ui_blend(xx, yy, (col & 0x00FFFFFFu) | (a << 24));
+        }
+    }
+}
+
+/* Stroke a rounded-rect ring of width `bw` (anti-aliased). The fill is drawn
+ * first and the ring on top: drawing the ring as a filled rect under a
+ * translucent fill made every selected card read as solid accent colour. */
+static void ui_ring(int x, int y, int w, int h, int r, uint32_t col, int bw) {
+    if (w <= 0 || h <= 0 || bw <= 0) return;
+    if (r < 0) r = (w < h ? w : h) / 2;
+    if (r > w / 2) r = w / 2;
+    if (r > h / 2) r = h / 2;
+    float cx = (float)x + (float)w * 0.5f;
+    float cy = (float)y + (float)h * 0.5f;
+    float hx = (float)w * 0.5f - (float)r;
+    float hy = (float)h * 0.5f - (float)r;
+    float fw = (float)bw;
+    for (int yy = y; yy < y + h; yy++) {
+        for (int xx = x; xx < x + w; xx++) {
+            float dx = fabsf((float)xx + 0.5f - cx) - hx;
+            float dy = fabsf((float)yy + 0.5f - cy) - hy;
+            if (dx < 0.f) dx = 0.f;
+            if (dy < 0.f) dy = 0.f;
+            float d = sqrtf(dx * dx + dy * dy) - (float)r;   /* <0 inside */
+            if (d > 0.5f) continue;                          /* outside */
+            float cov = 0.5f - d;                            /* outer edge AA */
+            float inner = d + fw;                            /* <0 => ring body */
+            if (-inner > 0.5f) continue;                     /* too far inside */
+            if (cov > -inner) cov = -inner;
+            if (cov <= 0.f) continue;
+            if (cov > 1.f) cov = 1.f;
+            unsigned a = (unsigned)((float)((col >> 24) & 0xFFu) * cov);
+            ui_blend(xx, yy, (col & 0x00FFFFFFu) | (a << 24));
+        }
+    }
+}
+
+static void ui_card(int x, int y, int w, int h, int r, uint32_t fill,
+                    uint32_t border, int bw) {
+    ui_round_rect(x, y, w, h, r, fill);
+    if (bw > 0) ui_ring(x, y, w, h, r, border, bw);
+}
+
+/* ---------- text ---------- */
+static const char *ui_next_cp(const char *s, int *cp) {
+    const unsigned char *p = (const unsigned char *)s;
+    if (!*p) { *cp = 0; return NULL; }
+    if (p[0] < 0x80) { *cp = p[0]; return s + 1; }
+    if ((p[0] & 0xE0) == 0xC0 && p[1]) { *cp = ((p[0] & 0x1F) << 6) | (p[1] & 0x3F); return s + 2; }
+    if ((p[0] & 0xF0) == 0xE0 && p[1] && p[2]) {
+        *cp = ((p[0] & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F); return s + 3;
+    }
+    if ((p[0] & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) {
+        *cp = ((p[0] & 0x07) << 18) | ((p[1] & 0x3F) << 12) |
+              ((p[2] & 0x3F) << 6) | (p[3] & 0x3F); return s + 4;
+    }
+    *cp = '?'; return s + 1;
+}
+
+static float ui_scale(int font, int px) {
+    return stbtt_ScaleForPixelHeight(&s_ui_font[font].info, (float)px);
+}
+
+static int ui_text_w(int font, int px, const char *s, float track) {
+    if (!s_ui_ready || !s) return 0;
+    float sc = ui_scale(font, px);
+    float w = 0.f;
+    int cp;
+    while ((s = ui_next_cp(s, &cp)) != NULL && cp) {
+        int adv = 0, lsb = 0;
+        stbtt_GetCodepointHMetrics(&s_ui_font[font].info, cp, &adv, &lsb);
+        w += (float)adv * sc + track;
+    }
+    return (int)(w + 0.5f);
+}
+
+static void ui_draw_text(int font, int px, int x, int baseline, uint32_t col,
+                         const char *s, float track) {
+    if (!s_ui_ready || !s) return;
+    float sc = ui_scale(font, px);
+    int cp;
+    int pen = x;
+    while ((s = ui_next_cp(s, &cp)) != NULL && cp) {
+        int adv = 0, lsb = 0;
+        stbtt_GetCodepointHMetrics(&s_ui_font[font].info, cp, &adv, &lsb);
+        int x0, y0, x1, y1;
+        stbtt_GetCodepointBitmapBox(&s_ui_font[font].info, cp, sc, sc,
+                                    &x0, &y0, &x1, &y1);
+        int gw = x1 - x0, gh = y1 - y0;
+        if (gw > 0 && gh > 0 && gw <= 96 && gh <= 96) {
+            unsigned char bmp[96 * 96];
+            stbtt_MakeCodepointBitmap(&s_ui_font[font].info, bmp, gw, gh, gw,
+                                      sc, sc, cp);
+            for (int j = 0; j < gh; j++) {
+                for (int i = 0; i < gw; i++) {
+                    unsigned a = bmp[j * gw + i];
+                    if (!a) continue;
+                    unsigned ca = (unsigned)(((col >> 24) & 0xFFu) * a / 255u);
+                    ui_blend(pen + x0 + i, baseline + y0 + j,
+                             (col & 0x00FFFFFFu) | (ca << 24));
+                }
+            }
+        }
+        pen += (int)((float)adv * sc + track + 0.5f);
+    }
+}
+
+static int ui_baseline_center(int font, int px, int cy) {
+    if (!s_ui_ready) return cy;
+    float sc = ui_scale(font, px);
+    int asc = 0, desc = 0, gap = 0;
+    stbtt_GetFontVMetrics(&s_ui_font[font].info, &asc, &desc, &gap);
+    int h = (int)((float)(asc - desc) * sc);
+    return cy - h / 2 + (int)((float)asc * sc);
+}
+
+/* Tail-ellipsis fitted to max px. */
+static void ui_text_fitted(int font, int px, int x, int baseline, uint32_t col,
+                           const char *s, int maxw, float track) {
+    if (!s || maxw <= 0) return;
+    if (ui_text_w(font, px, s, track) <= maxw) {
+        ui_draw_text(font, px, x, baseline, col, s, track);
+        return;
+    }
+    char buf[512];
+    int n = (int)strlen(s);
+    int keep = n;
+    while (keep > 0) {
+        snprintf(buf, sizeof(buf), "...%s", s + (n - keep));
+        if (ui_text_w(font, px, buf, track) <= maxw) break;
+        keep--;
+    }
+    if (keep <= 0) {
+        snprintf(buf, sizeof(buf), "...");
+    }
+    ui_draw_text(font, px, x, baseline, col, buf, track);
+}
+
+/* Draw a material-symbols glyph centred in a box. */
+static void ui_icon_box(int bx, int by, int bw, int bh, int font_px,
+                        uint32_t col, int cp) {
+    if (!s_ui_ready) return;
+    float sc = ui_scale(UI_ICON, font_px);
+    int adv = 0, lsb = 0;
+    stbtt_GetCodepointHMetrics(&s_ui_font[UI_ICON].info, cp, &adv, &lsb);
+    int asc = 0, desc = 0, gap = 0;
+    stbtt_GetFontVMetrics(&s_ui_font[UI_ICON].info, &asc, &desc, &gap);
+    int x0, y0, x1, y1;
+    stbtt_GetCodepointBitmapBox(&s_ui_font[UI_ICON].info, cp, sc, sc,
+                                &x0, &y0, &x1, &y1);
+    int gw = x1 - x0, gh = y1 - y0;
+    /* Centre the glyph's advance box horizontally and its em box vertically. */
+    int pen = bx + (bw - (int)((float)adv * sc + 0.5f)) / 2;
+    int baseline = by + bh / 2 + (int)((float)(asc + desc) * sc * 0.5f);
+    int gx = pen + x0;
+    int gy = baseline + y0;
+    if (gw > 0 && gh > 0 && gw <= 96 && gh <= 96) {
+        unsigned char bmp[96 * 96];
+        stbtt_MakeCodepointBitmap(&s_ui_font[UI_ICON].info, bmp, gw, gh, gw,
+                                  sc, sc, cp);
+        for (int j = 0; j < gh; j++)
+            for (int i = 0; i < gw; i++) {
+                unsigned a = bmp[j * gw + i];
+                if (!a) continue;
+                unsigned ca = (unsigned)(((col >> 24) & 0xFFu) * a / 255u);
+                ui_blend(gx + i, baseline + j, (col & 0x00FFFFFFu) | (ca << 24));
+            }
+    }
+}
+
+/* Category/page icons (Material Symbols codepoints from the subset). */
+static int ui_cat_icon(int cat) {
+    switch (cat) {
+    case 1: return 0xEB97; /* display_settings */
+    case 2: return 0xEA28; /* sports_esports */
+    default: return 0xE338; /* videogame_asset */
+    }
+}
+static int ui_page_icon(int page) {
+    switch (page) {
+    case PSM_PAGE_VIDEO: return 0xEB97;
+    case PSM_PAGE_CONTROLLER: case PSM_PAGE_PADKEYS: return 0xE30F; /* gamepad */
+    case PSM_PAGE_KEYS: return 0xE312; /* keyboard */
+    case PSM_PAGE_MEMCARDS: return 0xE623; /* sd_card */
+    case PSM_PAGE_PERF: return 0xE9E4; /* speed */
+    default: return 0xE161; /* save */
+    }
+}
+
+static void ui_chip(int x, int y, int h, uint32_t fill, uint32_t border,
+                    const char *text, int px, uint32_t fg) {
+    int pad = px / 2;
+    int tw = ui_text_w(UI_MONO_B, px, text, 1.0f);
+    int w = tw + pad * 2;
+    int r = h / 2 > 8 ? 8 : h / 2;
+    ui_card(x, y, w, h, r, fill, border, 1);
+    int ty = ui_baseline_center(UI_MONO_B, px, y + h / 2);
+    ui_draw_text(UI_MONO_B, px, x + pad, ty, fg, text, 1.0f);
+}
+static int ui_chip_w(const char *text, int px) {
+    return ui_text_w(UI_MONO_B, px, text, 1.0f) + px;
+}
+
+/* Draw the optional cover art "object-fit: cover" inside a rounded box. */
+static void ui_cover(int bx, int by, int bw, int bh, int radius) {
+    if (!s_cover_rgba || s_cover_w <= 0 || s_cover_h <= 0 || bw <= 0 || bh <= 0) return;
+    float sx = (float)bw / (float)s_cover_w;
+    float sy = (float)bh / (float)s_cover_h;
+    float sc = sx > sy ? sx : sy;
+    float src_w = (float)bw / sc, src_h = (float)bh / sc;
+    float ox = ((float)s_cover_w - src_w) * 0.5f;
+    float oy = ((float)s_cover_h - src_h) * 0.5f;
+    float cx = (float)bx + (float)bw * 0.5f;
+    float cy = (float)by + (float)bh * 0.5f;
+    float hx = (float)bw * 0.5f - (float)radius;
+    float hy = (float)bh * 0.5f - (float)radius;
+    for (int y = 0; y < bh; y++) {
+        for (int x = 0; x < bw; x++) {
+            float dx = fabsf((float)(bx + x) + 0.5f - cx) - hx;
+            float dy = fabsf((float)(by + y) + 0.5f - cy) - hy;
+            if (dx < 0.f) dx = 0.f;
+            if (dy < 0.f) dy = 0.f;
+            float d = sqrtf(dx * dx + dy * dy) - (float)radius;
+            float cov = 0.5f - d;
+            if (cov <= 0.f) continue;
+            if (cov > 1.f) cov = 1.f;
+            int sxp = (int)(ox + ((float)x + 0.5f) / sc);
+            int syp = (int)(oy + ((float)y + 0.5f) / sc);
+            if (sxp < 0) sxp = 0;
+            if (syp < 0) syp = 0;
+            if (sxp >= s_cover_w) sxp = s_cover_w - 1;
+            if (syp >= s_cover_h) syp = s_cover_h - 1;
+            const unsigned char *p = s_cover_rgba + ((size_t)syp * (size_t)s_cover_w + (size_t)sxp) * 4u;
+            unsigned a = (unsigned)((float)p[3] * cov);
+            ui_blend(bx + x, by + y, (a << 24) | ((unsigned)p[0] << 16) |
+                                      ((unsigned)p[1] << 8) | (unsigned)p[2]);
+        }
+    }
+}
+
+static void rasterize_panel_modern(void) {
+    int W = s_pw, H = s_ph;
+    float s = (float)H / 1080.0f;
+    if (s < 0.75f) s = 0.75f;
+    if (s > 2.0f) s = 2.0f;
+#define S(v) ((int)((float)(v) * s + 0.5f))
+    int M = S(24);
+    int cat = psx_shortcut_menu_category();
+
+    /* Every redraw must start from a clean buffer: the scrim and the card
+     * fills are translucent source-over blends, so painting over the previous
+     * frame left the old page's rows ghosting behind the new one. */
+    memset(s_panel, 0, (size_t)W * (size_t)H * sizeof(uint32_t));
+
+    ui_rect(0, 0, W, H, UI_C_SCRIM);
+
+    /* ---- sidebar ---- */
+    int sbx = M, sby = M, sbw = S(300), sbh = H - 2 * M;
+    ui_card(sbx, sby, sbw, sbh, S(16), UI_C_SIDEBAR, UI_C_BORDER, 1);
+
+    /* brand */
+    {
+        int bx = sbx + S(12), by = sby + S(12), bw = sbw - S(24), bh = S(64);
+        ui_card(bx, by, bw, bh, S(12), UI_C_CARD_HI, UI_C_BORDER, 1);
+        int ibw = s_cover_rgba ? S(46) : S(44);
+        int ibh = s_cover_rgba ? S(52) : S(44);
+        int ix = bx + S(10), iy = by + (bh - ibh) / 2;
+        ui_card(ix, iy, ibw, ibh, S(9), UI_C_ELEV, 0x667DF4FFu, 1);
+        if (s_cover_rgba)
+            ui_cover(ix, iy, ibw, ibh, S(9));
+        else
+            ui_icon_box(ix, iy, ibw, ibh, S(24), UI_C_CYAN_SOFT, 0xE019 /* album */);
+        int ib = ibw;
+        int tx = ix + ib + S(12);
+        int tmax = bx + bw - S(10) - tx;
+        ui_text_fitted(UI_SANS_SB, S(15), tx,
+                       ui_baseline_center(UI_SANS_SB, S(15), by + S(24)),
+                       UI_C_TEXT, s_badge_name[0] ? s_badge_name : "DW7", tmax, 0.2f);
+        ui_text_fitted(UI_MONO_R, S(10), tx,
+                       ui_baseline_center(UI_MONO_R, S(10), by + S(46)),
+                       UI_C_TEAL, s_badge_sub[0] ? s_badge_sub : "SLUS-01206", tmax, 1.2f);
+    }
+
+    /* section label */
+    {
+        int lx = sbx + S(18), ly = sby + S(96);
+        char up[32]; int k = 0;
+        const char *t = "SHORTCUTS";
+        for (; t[k] && k < 31; k++) up[k] = (char)((t[k] >= 'a' && t[k] <= 'z') ? t[k] - 32 : t[k]);
+        up[k] = 0;
+        ui_draw_text(UI_MONO_B, S(10), lx,
+                     ui_baseline_center(UI_MONO_B, S(10), ly + S(8)), UI_C_MUTED, up, 2.0f);
+    }
+
+    /* tabs */
+    {
+        const char *names[3] = { "GAME & SAVES", "VIDEO", "CONTROLLER" };
+        for (int i = 0; i < 3; i++) {
+            int tx = sbx + S(12);
+            int ty = sby + S(112) + i * S(66);
+            int tw = sbw - S(24);
+            int th = S(56);
+            int active = (cat == i);
+            ui_card(tx, ty, tw, th, S(10),
+                    active ? UI_C_SEL_FILL : UI_C_CARD,
+                    active ? UI_C_SEL_BORDER : UI_C_BORDER, 1);
+            int ib = S(34);
+            int ix = tx + S(10);
+            int iy = ty + (th - ib) / 2;
+            ui_card(ix, iy, ib, ib, S(8),
+                    active ? 0x4000F0FFu : UI_C_ELEV,
+                    0, 0);
+            ui_icon_box(ix, iy, ib, ib, S(20),
+                        active ? UI_C_CYAN_SOFT : (i == 2 ? UI_C_PURPLE : UI_C_MUTED),
+                        ui_cat_icon(i));
+            ui_text_fitted(UI_SANS_SB, S(13), ix + ib + S(10),
+                           ui_baseline_center(UI_SANS_SB, S(13), ty + th / 2),
+                           active ? UI_C_CYAN_SOFT : UI_C_TEXT,
+                           names[i], tx + tw - S(10) - (ix + ib + S(10)), 0.3f);
+        }
+    }
+
+    /* quick keys */
+    {
+        int qy = sby + S(112) + 3 * S(66) + S(8);
+        ui_rect(sbx + S(16), qy, sbw - S(32), 1, UI_C_BORDER_HI);
+        qy += S(14);
+        ui_draw_text(UI_MONO_B, S(10), sbx + S(18),
+                     ui_baseline_center(UI_MONO_B, S(10), qy + S(8)),
+                     UI_C_MUTED, "QUICK KEYS", 2.0f);
+        qy += S(22);
+        static const char *keys[4][2] = {
+            { "F1", "MENU" }, { "F7", "SAVE STATES" },
+            { "F6", "SCANLINES" }, { "F9", "FAST FWD" } };
+        for (int i = 0; i < 4; i++) {
+            int rowy = qy + i * S(26);
+            int kw = ui_text_w(UI_MONO_B, S(10), keys[i][0], 1.0f) + S(12);
+            ui_card(sbx + S(18), rowy + S(4), kw, S(18), S(5),
+                    UI_C_CARD_HI, UI_C_BORDER, 1);
+            ui_draw_text(UI_MONO_B, S(10), sbx + S(18) + S(6),
+                         ui_baseline_center(UI_MONO_B, S(10), rowy + S(13)),
+                         UI_C_CYAN_SOFT, keys[i][0], 1.0f);
+            ui_draw_text(UI_MONO_R, S(10), sbx + S(18) + kw + S(8),
+                         ui_baseline_center(UI_MONO_R, S(10), rowy + S(13)),
+                         UI_C_MUTED, keys[i][1], 1.0f);
+        }
+    }
+
+    /* footer */
+    ui_draw_text(UI_MONO_R, S(10), sbx + S(18),
+                 sby + sbh - S(22), UI_C_DIM, "F1 CLOSE", 1.0f);
+
+    /* ---- content ---- */
+    int cx = sbx + sbw + S(16);
+    int cy = M;
+    int cw = W - cx - M;
+    int ch = H - 2 * M;
+
+    /* header */
+    {
+        int hh = S(72);
+        ui_card(cx, cy, cw, hh, S(14), UI_C_CARD, UI_C_BORDER, 1);
+        int ib = S(44);
+        int ix = cx + S(12), iy = cy + (hh - ib) / 2;
+        ui_card(ix, iy, ib, ib, S(10), UI_C_ELEV, 0x667DF4FFu, 1);
+        ui_icon_box(ix, iy, ib, ib, S(24), UI_C_CYAN_SOFT, ui_page_icon(s_page));
+        int tx = ix + ib + S(14);
+        uint32_t tcol = (cat == 2) ? UI_C_PURPLE : UI_C_CYAN_SOFT;
+        ui_text_fitted(UI_SANS_SB, S(20), tx,
+                       ui_baseline_center(UI_SANS_SB, S(20), cy + hh / 2),
+                       UI_C_TEXT, s_title[0] ? s_title : "MENU",
+                       cw - (tx - cx) - S(24) - (s_tag[0] ? ui_chip_w(s_tag, S(11)) + S(16) : 0),
+                       0.2f);
+        if (s_tag[0]) {
+            int pxx = S(11);
+            int tw = ui_text_w(UI_MONO_B, pxx, s_tag, 1.0f) + pxx;
+            int chipx = cx + cw - S(14) - tw;
+            ui_chip(chipx, cy + (hh - S(24)) / 2, S(24), UI_C_CARD_HI,
+                    UI_C_BORDER, s_tag, pxx, tcol);
+        }
+        cy += hh + S(14);
+    }
+
+    /* rows */
+    {
+        int hint_h = S(28);
+        int area_h = H - M - cy - hint_h;
+        int n = s_row_count > 0 ? s_row_count : 1;
+        int gap = S(8);
+        int rh = S(52);
+        if (rh < S(36)) rh = S(36);
+        if (n * (rh + gap) - gap > area_h) {
+            gap = S(4);
+            rh = (area_h - (n - 1) * gap) / (n > 0 ? n : 1);
+            if (rh < S(30)) rh = S(30);
+        }
+        for (int i = 0; i < s_row_count; i++) {
+            const PsmRow *r = &s_rows[i];
+            int y = cy + i * (rh + gap);
+            if (y + rh > H - M - hint_h) break;
+            int sel = (i == s_selected) && r->enabled;
+            ui_card(cx, y, cw, rh, S(10),
+                    sel ? UI_C_SEL_FILL : UI_C_CARD,
+                    sel ? UI_C_SEL_BORDER : UI_C_BORDER, 1);
+            int lx = cx + S(16);
+            int lab_r = lx;
+            uint32_t fg = !r->enabled ? UI_C_DIM : (sel ? 0xFFFFFFFFu : UI_C_TEXT);
+            int lpx = S(13);
+            int lbase = ui_baseline_center(sel ? UI_SANS_SB : UI_SANS_R, lpx, y + rh / 2);
+            ui_text_fitted(sel ? UI_SANS_SB : UI_SANS_R, lpx, lx, lbase, fg,
+                           r->label, cw - S(220), 0.2f);
+            lab_r = lx + ui_text_w(sel ? UI_SANS_SB : UI_SANS_R, lpx, r->label, 0.2f) + S(12);
+
+            if (r->value && r->value[0]) {
+                int vpx = S(11);
+                int vmax = cx + cw - S(14) - lab_r - S(8);
+                if (vmax < S(40)) vmax = S(40);
+                int tw = ui_text_w(UI_MONO_R, vpx, r->value, 1.0f);
+                int vw = tw < vmax ? tw : vmax;
+                uint32_t vfg = UI_C_MUTED;
+                if (toggle_style(r->value)) vfg = UI_C_TEAL;
+                else if (!strcmp(r->value, "OFF")) vfg = UI_C_DIM;
+                if (sel) vfg = UI_C_CYAN;
+                int pillh = S(24);
+                int pillx = cx + cw - S(14) - vw - S(10);
+                if (pillx < lab_r) pillx = lab_r;
+                ui_card(pillx, y + (rh - pillh) / 2, vw + S(20), pillh, S(6),
+                        UI_C_CARD_HI, UI_C_BORDER, 1);
+                ui_text_fitted(UI_MONO_R, vpx, pillx + S(10),
+                               ui_baseline_center(UI_MONO_R, vpx, y + rh / 2),
+                               vfg, r->value, vmax, 1.0f);
+            }
+        }
+    }
+
+    /* hint */
+    if (s_hint[0])
+        ui_draw_text(UI_MONO_R, S(10), cx + S(2), H - M - S(10),
+                     UI_C_MUTED, s_hint, 1.0f);
+
+    /* capture dialog */
+    if (s_capturing[0]) {
+        int dw = S(520), dh = S(150);
+        if (dw > W - S(80)) dw = W - S(80);
+        int dx = (W - dw) / 2, dy = (H - dh) / 2;
+        ui_rect(0, 0, W, H, 0x66000000);
+        ui_card(dx, dy, dw, dh, S(16), UI_C_CARD_HI, UI_C_SEL_BORDER, 1);
+        ui_rect(dx + S(16), dy, dw - S(32), S(3), UI_C_CYAN);
+        ui_text_fitted(UI_SANS_SB, S(16), dx + S(22),
+                       ui_baseline_center(UI_SANS_SB, S(16), dy + S(36)),
+                       UI_C_TEXT, s_capturing, dw - S(44), 0.2f);
+        ui_draw_text(UI_MONO_R, S(11), dx + S(22),
+                     ui_baseline_center(UI_MONO_R, S(11), dy + S(78)),
+                     UI_C_MUTED, "PRESS A KEY OR BUTTON", 1.0f);
+        ui_draw_text(UI_MONO_R, S(11), dx + S(22),
+                     ui_baseline_center(UI_MONO_R, S(11), dy + S(102)),
+                     UI_C_DIM, "ESC CANCELS", 1.0f);
+    }
+
+    s_dirty = 0;
+#undef S
+}
+
+static int ui_ensure_buffer(int w, int h) {
+    if (w <= 0 || h <= 0) return 0;
+    if (s_panel && s_pw == w && s_ph == h) return 1;
+    uint32_t *p = (uint32_t *)realloc(s_panel, (size_t)w * (size_t)h * sizeof(uint32_t));
+    if (!p) return 0;
+    s_panel = p;
+    s_pw = w;
+    s_ph = h;
+    memset(s_panel, 0, (size_t)w * (size_t)h * sizeof(uint32_t));
+    s_dirty = 1;
+    return 1;
+}
+
 int psx_shortcut_menu_overlay_image(const uint32_t **pixels, int *w, int *h)
 {
     if (!s_open) {
@@ -424,7 +1055,25 @@ int psx_shortcut_menu_overlay_image(const uint32_t **pixels, int *w, int *h)
         if (h) *h = 0;
         return 0;
     }
-    if (s_dirty) rasterize_panel();
+    if (s_ui_ready) {
+        int tw = s_view_w > 0 ? s_view_w : 1280;
+        int th = s_view_h > 0 ? s_view_h : 720;
+        if (ui_ensure_buffer(tw, th)) {
+            if (s_dirty) rasterize_panel_modern();
+            if (pixels) *pixels = s_panel;
+            if (w) *w = s_pw;
+            if (h) *h = s_ph;
+            return 1;
+        }
+    }
+    /* Legacy fallback (bitmap font). */
+    if (!ui_ensure_buffer(PSM_W, PSM_H)) {
+        if (pixels) *pixels = NULL;
+        if (w) *w = 0;
+        if (h) *h = 0;
+        return 0;
+    }
+    if (s_dirty) rasterize_panel_legacy();
     if (pixels) *pixels = s_panel;
     if (w) *w = PSM_W;
     if (h) *h = PSM_H;

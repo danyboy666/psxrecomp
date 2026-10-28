@@ -98,6 +98,11 @@ typedef struct {
     int         enabled; /* 0 => dim, not selectable (info row) */
 } PsmRow;
 
+/* Load the Modern-UI fonts from <asset_dir> (assets/menu). If they are
+ * missing the module keeps its legacy bitmap renderer. */
+void psx_shortcut_menu_init(const char *asset_dir);
+/* Render at the window's drawable size (1:1 composite). Call each present. */
+void psx_shortcut_menu_set_viewport(int w, int h);
 void psx_shortcut_menu_set_open(int open);
 int  psx_shortcut_menu_is_open(void);
 int  psx_shortcut_menu_page(void);

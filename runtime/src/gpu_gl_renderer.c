@@ -9842,6 +9842,20 @@ static void gl_swap_with_osd(void) {
                 vy = wh - (int)((float)dh * slide + 0.5f);
                 gl_draw_osd_image(px, ow, oh, dw, dh, 0, vy, ww, wh);
             }
+            {
+                /* The in-game shortcut menu renders at the drawable size so it
+                 * composites 1:1 (crisp at 1440p/4K) instead of a 640x480
+                 * bitmap being scaled up. */
+                extern void psx_shortcut_menu_set_viewport(int w, int h);
+                psx_shortcut_menu_set_viewport(ww, wh);
+            }
+            {
+                /* The in-game shortcut menu renders at the drawable size so it
+                 * composites 1:1 (crisp at 1440p/4K) instead of a 640x480
+                 * bitmap being scaled up. */
+                extern void psx_shortcut_menu_set_viewport(int w, int h);
+                psx_shortcut_menu_set_viewport(ww, wh);
+            }
             if (ov_image(3, &px, &ow, &oh) && px)
                 gl_draw_osd_image(px, ow, oh, ww, wh, 0, 0, ww, wh);
             /* In-game overlay provider (host_overlay.h P2), over everything

@@ -498,6 +498,7 @@ set(PSXRECOMP_RUNTIME_SOURCES
     ${PSXRECOMP_ROOT}/runtime/src/mod_packages.cpp
     ${PSXRECOMP_ROOT}/runtime/src/mod_media.cpp
     ${PSXRECOMP_ROOT}/runtime/src/fmv_external.cpp
+    ${PSXRECOMP_ROOT}/runtime/src/menu_cover.cpp
     ${PSXRECOMP_ROOT}/runtime/src/mod_runtime.cpp
     ${PSXRECOMP_ROOT}/runtime/src/mod_netplay.c
     ${PSXRECOMP_ROOT}/runtime/src/mod_resident.cpp

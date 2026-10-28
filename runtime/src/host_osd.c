@@ -536,6 +536,13 @@ void host_osd_draw_sdl(struct SDL_Renderer *renderer) {
             sdl_blit_argb(renderer, &s_sdl_rw_tex, &s_sdl_rw_tw, &s_sdl_rw_th,
                           px, w, h, 0, y, dw, dh);
         }
+        {
+            /* Software/SDL path: render the menu in the logical space this
+             * presenter blits with (GL uses the drawable size instead). */
+            int lw = 640, lh = 480;
+            sdl_logical_size(renderer, &lw, &lh);
+            psx_shortcut_menu_set_viewport(lw, lh);
+        }
         if (psx_shortcut_menu_overlay_image(&px, &w, &h) && px) {
             int lw = 640, lh = 480;
             sdl_logical_size(renderer, &lw, &lh);
