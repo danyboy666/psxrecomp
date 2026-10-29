@@ -2,6 +2,7 @@
 #define PSXRECOMP_MEMCARD_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -74,6 +75,27 @@ int memcard_debug_read_buffer(int card, uint32_t offset, uint32_t len,
  * import marks dirty and flushes to the bound filepath. Returns 0 on success. */
 int memcard_export_raw(int card, uint8_t *dst);
 int memcard_import_raw(int card, const uint8_t *src);
+
+/* Result kinds reported by memcard_import_external(). */
+enum {
+    MEMCARD_IMPORT_KIND_CARD = 0,   /* whole 128KB card image replaced */
+    MEMCARD_IMPORT_KIND_SAVE = 1    /* one save inserted into a free slot */
+};
+
+/* Import a PS1 memory-card image or a single save file into `card`.
+ *
+ * Whole cards (detected by the "MC" frame magic, with or without a small
+ * container header): .mcd/.mcr/.mc/.srm/.bin/.psm/.ps/.ddf, PS3 .vm1,
+ * DexDrive .gme (0xF40 header), VGS .vgs/.mem (64), pSX .psx (256).
+ * Single saves: raw N*8192 files (MemcardRex "raw" export; name taken from
+ * the file name) and .mcs (128-byte directory frame + N*8192 blocks).
+ *
+ * Returns 0 on success and sets *kind_out to MEMCARD_IMPORT_KIND_*;
+ * *name_out receives the inserted save name (or "CARD IMAGE" for a card).
+ * Returns -1 with a user-facing reason in err_out on failure. */
+int memcard_import_external(int card, const char *path, int *kind_out,
+                            char *name_out, size_t namecap,
+                            char *err_out, size_t errcap);
 
 /* Redirect on-disk paths for both slots (e.g. guest netplay sandbox) without
  * reloading RAM. Subsequent flushes write to the new paths. Returns 0. */

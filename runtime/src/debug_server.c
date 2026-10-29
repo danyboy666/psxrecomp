@@ -9311,6 +9311,26 @@ static void handle_shortcut_menu(int id, const char *json)
              id, is_open ? 1 : 0, psx_shortcut_menu_page());
 }
 
+/* mc_import path=<file> [card=<1|2>]: import a PS1 card image or a single
+ * save into a live slot (same engine as the in-game menu). */
+static void handle_mc_import(int id, const char *json)
+{
+    char path[1024] = "", err[256] = "", name[64] = "";
+    char err_j[512] = "", name_j[256] = "";
+    int card = json_get_int(json, "card", 1) - 1;
+    int kind = 0;
+    json_get_str(json, "path", path, sizeof path);
+    int rc = memcard_import_external(card, path, &kind, name, sizeof name,
+                                     err, sizeof err);
+    json_escape_string(err_j, sizeof(err_j), err);
+    json_escape_string(name_j, sizeof(name_j), name);
+    send_fmt("{\"id\":%d,\"ok\":%s,\"kind\":\"%s\",\"name\":\"%s\","
+             "\"error\":\"%s\"}",
+             id, rc == 0 ? "true" : "false",
+             rc == 0 ? (kind == MEMCARD_IMPORT_KIND_SAVE ? "save" : "card") : "",
+             name_j, err_j);
+}
+
 /* host_key name=<SDL scancode name> down=<1|0> (both when omitted). */
 extern int psx_debug_push_host_key(const char *name, int down);
 static void handle_host_key(int id, const char *json)
@@ -16029,6 +16049,7 @@ static const CmdEntry s_commands[] = {
     { "host_pause",        handle_host_pause },
     { "host_key",          handle_host_key },
     { "shortcut_menu", handle_shortcut_menu },
+    { "mc_import",     handle_mc_import },
     { "menu_host",         handle_menu_host },
     { "host_mouse",        handle_host_mouse },
     { "scanline",          handle_scanline },

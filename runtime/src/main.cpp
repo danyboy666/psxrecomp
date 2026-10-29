@@ -9055,6 +9055,7 @@ static void shortcut_build_rows(int page)
         rows[n++] = { "QUICK LOAD (SLOT 1)",  NULL, PSM_ACT_QUICK_LOAD, 1 };
         rows[n++] = { "SAVE STATES...",       NULL, PSM_ACT_SAVE_MENU, 1 };
         rows[n++] = { "MEMORY CARDS...",      NULL, PSM_ACT_MEMCARDS, 1 };
+        rows[n++] = { "LOAD EXTERNAL SAVE...", NULL, PSM_ACT_EXT_LOAD, 1 };
         {
             static char discval[32];
             int dc = cdrom_disc_roster_count();
@@ -9118,14 +9119,15 @@ static void shortcut_build_rows(int page)
         psx_shortcut_menu_set_page_tag("SLOT 1/2");
         rows[n++] = { "CARD 1 (SLOT 1)", mc0, PSM_ACT_NONE, 0 };
         rows[n++] = { "CARD 2 (SLOT 2)", mc1, PSM_ACT_NONE, 0 };
-        rows[n++] = { "FORMAT CARD 1", NULL, PSM_ACT_MC_FORMAT1, 1 };
-        rows[n++] = { "FORMAT CARD 2", NULL, PSM_ACT_MC_FORMAT2, 1 };
-        rows[n++] = { "IMPORT CARD 1 (.MCD)...", NULL, PSM_ACT_MC_IMPORT1, 1 };
-        rows[n++] = { "EXPORT CARD 1 (.MCD)...", NULL, PSM_ACT_MC_EXPORT1, 1 };
-        rows[n++] = { "IMPORT CARD 2 (.MCD)...", NULL, PSM_ACT_MC_IMPORT2, 1 };
-        rows[n++] = { "EXPORT CARD 2 (.MCD)...", NULL, PSM_ACT_MC_EXPORT2, 1 };
+        rows[n++] = { "DW7 LOADS SAVES ONLY FROM THE TITLE SCREEN", NULL, PSM_ACT_NONE, 0 };
+        rows[n++] = { "LOAD SAVE OR CARD IMAGE -> CARD 1...", NULL, PSM_ACT_MC_LOAD1, 1 };
+        rows[n++] = { "LOAD SAVE OR CARD IMAGE -> CARD 2...", NULL, PSM_ACT_MC_LOAD2, 1 };
+        rows[n++] = { "SAVE CARD 1 TO FILE...", NULL, PSM_ACT_MC_EXPORT1, 1 };
+        rows[n++] = { "SAVE CARD 2 TO FILE...", NULL, PSM_ACT_MC_EXPORT2, 1 };
+        rows[n++] = { "FORMAT CARD 1 (ERASES ALL SAVES)", NULL, PSM_ACT_MC_FORMAT1, 1 };
+        rows[n++] = { "FORMAT CARD 2 (ERASES ALL SAVES)", NULL, PSM_ACT_MC_FORMAT2, 1 };
         rows[n++] = { "BACK", NULL, PSM_ACT_BACK, 1 };
-        psx_shortcut_menu_set_hint("ENTER/X SELECT   ESC/B BACK");
+        psx_shortcut_menu_set_hint("IMPORT ANY TIME - THEN CONTINUE AT TITLE");
         break;
     }
 
@@ -9494,11 +9496,12 @@ static void shortcut_menu_activate(void)
         std::exit(0);
         break;
 
+    case PSM_ACT_EXT_LOAD: shortcut_mc_import(0); shortcut_build_rows(PSM_PAGE_GAME); break;
     case PSM_ACT_MC_FORMAT1: shortcut_mc_format(0); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
     case PSM_ACT_MC_FORMAT2: shortcut_mc_format(1); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
-    case PSM_ACT_MC_IMPORT1: shortcut_mc_import(0); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
+    case PSM_ACT_MC_LOAD1: shortcut_mc_import(0); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
     case PSM_ACT_MC_EXPORT1: shortcut_mc_export(0); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
-    case PSM_ACT_MC_IMPORT2: shortcut_mc_import(1); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
+    case PSM_ACT_MC_LOAD2: shortcut_mc_import(1); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
     case PSM_ACT_MC_EXPORT2: shortcut_mc_export(1); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
 
     case PSM_ACT_V_MODE: {
@@ -9871,13 +9874,20 @@ static void SDLCALL shortcut_dialog_cb(void *user, const char *const *files, int
 static int shortcut_pick_file(int save, const char *defname, char *out, size_t cap)
 {
     ShortcutDialogPick pick;
-    SDL_DialogFileFilter filt[1];
+    SDL_DialogFileFilter filt[2];
     Uint64 t0;
     std::memset(&pick, 0, sizeof(pick));
-    filt[0].name = "Memory card (.mcd)";
-    filt[0].pattern = "mcd";
-    if (save) SDL_ShowSaveFileDialog(shortcut_dialog_cb, &pick, sdl_window, filt, 1, defname);
-    else      SDL_ShowOpenFileDialog(shortcut_dialog_cb, &pick, sdl_window, filt, 1, NULL, false);
+    if (save) {
+        filt[0].name = "Memory card (.mcd)";
+        filt[0].pattern = "mcd";
+        SDL_ShowSaveFileDialog(shortcut_dialog_cb, &pick, sdl_window, filt, 1, defname);
+    } else {
+        filt[0].name = "PS1 save or memory card";
+        filt[0].pattern = "mcd;mcr;mc;srm;gme;vgs;mem;psx;vm1;vmc;bin;mcs;raw";
+        filt[1].name = "All files";
+        filt[1].pattern = "*";
+        SDL_ShowOpenFileDialog(shortcut_dialog_cb, &pick, sdl_window, filt, 2, NULL, false);
+    }
     t0 = SDL_GetTicks();
     while (!pick.done && SDL_GetTicks() - t0 < 120000) {
         SDL_Event ev;
@@ -9891,20 +9901,26 @@ static int shortcut_pick_file(int save, const char *defname, char *out, size_t c
 
 static void shortcut_mc_import(int slot)
 {
-    char path[1024];
-    uint8_t *buf;
-    size_t nread;
-    FILE *f;
-    if (!shortcut_pick_file(0, NULL, path, sizeof(path))) { host_osd_push("Import cancelled", 1200); return; }
-    f = fopen(path, "rb");
-    if (!f) { host_osd_push("Open failed", 1500); return; }
-    buf = (uint8_t *)malloc(MEMCARD_SIZE);
-    if (!buf) { fclose(f); host_osd_push("Import failed", 1500); return; }
-    nread = fread(buf, 1, MEMCARD_SIZE, f);
-    fclose(f);
-    if (nread != MEMCARD_SIZE) { free(buf); host_osd_push("Not a 128 KB .mcd", 1800); return; }
-    host_osd_push(memcard_import_raw(slot, buf) == 0 ? "Card imported" : "Import failed", 1500);
-    free(buf);
+    char path[1024], err[256], name[64], msg[256];
+    int kind = MEMCARD_IMPORT_KIND_CARD;
+    if (!shortcut_pick_file(0, NULL, path, sizeof(path))) {
+        host_osd_push("Import cancelled", 1200);
+        return;
+    }
+    if (memcard_import_external(slot, path, &kind, name, sizeof(name),
+                                err, sizeof(err)) != 0) {
+        std::snprintf(msg, sizeof(msg), "Import failed: %s",
+                      err[0] ? err : "unknown error");
+        host_osd_push(msg, 3200);
+        return;
+    }
+    if (kind == MEMCARD_IMPORT_KIND_SAVE)
+        std::snprintf(msg, sizeof(msg),
+                      "Save added to Card %d - CONTINUE at title", slot + 1);
+    else
+        std::snprintf(msg, sizeof(msg),
+                      "Card %d replaced - CONTINUE at title", slot + 1);
+    host_osd_push(msg, 3000);
 }
 
 static void shortcut_mc_export(int slot)

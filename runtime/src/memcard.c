@@ -386,3 +386,282 @@ int memcard_reload_bound(void) {
     }
     return 0;
 }
+
+/* ------------------------------------------------------------------------
+ * External card / save import
+ *
+ * Card layout (verified against real cards and DuckStation's reader):
+ *   frame 0        "MC" magic, XOR checksum in byte 0x7F
+ *   frames 1..15   directory, one entry per 8KB data block
+ *   frames 16..35  broken-sector list
+ *   frames 64..    the 15 data blocks (block N starts at frame N*64)
+ *
+ * Directory entry (128 bytes):
+ *   0x00 u32 state  0x51 first / 0x52 middle / 0x53 last, (state&0xF0)==0xA0 free
+ *   0x04 u32 size   logical file size in bytes
+ *   0x08 u16 next   next block index - 1, 0xFFFF = end
+ *   0x0A char name[20]  region + serial + save name, NUL padded
+ *   0x7F u8  checksum  XOR of bytes 0x00..0x7E
+ * ------------------------------------------------------------------------ */
+
+#define MC_FRAME_SIZE   128
+#define MC_BLOCK_SIZE   8192
+#define MC_MAX_BLOCKS   15
+#define MC_DF_STATE     0x00
+#define MC_DF_SIZE      0x04
+#define MC_DF_NEXT      0x08
+#define MC_DF_NAME      0x0A
+#define MC_DF_NAME_MAX  20
+#define MC_DF_CHECKSUM  0x7F
+
+static uint32_t mc_rd32(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void mc_wr32(uint8_t* p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+    p[2] = (uint8_t)((v >> 16) & 0xFF);
+    p[3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
+static void mc_wr16(uint8_t* p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+}
+
+/* A card image starts with "MC" followed by a valid frame checksum. */
+static int mc_looks_like_card(const uint8_t* p, size_t avail) {
+    if (avail < MEMCARD_SIZE) return 0;
+    if (p[0] != 'M' || p[1] != 'C') return 0;
+    return frame_checksum(p) == p[MC_DF_CHECKSUM];
+}
+
+/* Locate the 128KB card inside a file: bare, or behind a small container
+ * header (DexDrive .gme 0xF40, VGS .vgs/.mem 64, pSX .psx 256, ...). */
+static int mc_find_card_offset(const uint8_t* buf, size_t len) {
+    size_t off;
+    size_t limit;
+    if (len < MEMCARD_SIZE) return -1;
+    limit = len - MEMCARD_SIZE;
+    if (limit > 4096) limit = 4096;
+    for (off = 0; off <= limit; off++) {
+        if (mc_looks_like_card(buf + off, len - off)) return (int)off;
+    }
+    return -1;
+}
+
+static int mc_entry_free(const uint8_t* f) {
+    return (mc_rd32(f + MC_DF_STATE) & 0xF0u) == 0xA0u;
+}
+
+static int mc_entry_head(const uint8_t* f) {
+    return mc_rd32(f + MC_DF_STATE) == 0x51u;
+}
+
+static int mc_name_eq(const uint8_t* f, const char* name) {
+    int i;
+    for (i = 0; i < MC_DF_NAME_MAX; i++) {
+        const char a = (char)f[MC_DF_NAME + i];
+        const char b = name[i];
+        if (a != b) return 0;
+        if (a == '\0') return 1;
+    }
+    return name[MC_DF_NAME_MAX] == '\0';
+}
+
+/* Copy a save name from an import path (MemcardRex raw exports are named
+ * after the directory entry). Drops the extension and sanitizes. */
+static void mc_name_from_path(const char* path, char* out, size_t cap) {
+    const char* base = path ? path : "";
+    const char* q;
+    size_t n = 0;
+    for (q = base; *q; q++) {
+        if (*q == '/' || *q == '\\') base = q + 1;
+    }
+    for (q = base; *q && *q != '.'; q++) {
+        unsigned char c = (unsigned char)*q;
+        if (cap == 0 || n + 1 >= cap) break;
+        if (c < 32 || c > 126) c = '_';
+        out[n++] = (char)c;
+    }
+    if (n == 0) {
+        snprintf(out, cap, "IMPORTED");
+        return;
+    }
+    out[n] = '\0';
+}
+
+/* Place `nblocks` 8KB save blocks into free directory entries, building the
+ * chain and per-entry checksums. The block payload (title/icon frames and
+ * save data) is copied verbatim; only directory entries are generated. */
+static int mc_insert_blocks(uint8_t* card, const char* name,
+                            const uint8_t* blocks, int nblocks,
+                            char* err, size_t errcap) {
+    int free_slots[MC_MAX_BLOCKS];
+    int nfree = 0;
+    int i;
+
+    if (nblocks < 1 || nblocks > MC_MAX_BLOCKS) {
+        snprintf(err, errcap, "Save is too large for a PS1 memory card");
+        return -1;
+    }
+    for (i = 1; i <= MC_MAX_BLOCKS; i++) {
+        const uint8_t* f = card + i * MC_FRAME_SIZE;
+        if (mc_entry_free(f)) free_slots[nfree++] = i;
+    }
+    if (nfree < nblocks) {
+        snprintf(err, errcap,
+                 "Not enough free space: needs %d block%s, card has %d free",
+                 nblocks, nblocks == 1 ? "" : "s", nfree);
+        return -1;
+    }
+    for (i = 1; i <= MC_MAX_BLOCKS; i++) {
+        const uint8_t* f = card + i * MC_FRAME_SIZE;
+        if (mc_entry_head(f) && mc_name_eq(f, name)) {
+            snprintf(err, errcap,
+                     "A save named \"%.*s\" is already on this card",
+                     MC_DF_NAME_MAX, name);
+            return -1;
+        }
+    }
+    for (i = 0; i < nblocks; i++) {
+        uint8_t* f = card + free_slots[i] * MC_FRAME_SIZE;
+        memset(f, 0, MC_FRAME_SIZE);
+        if (i == 0) {
+            mc_wr32(f + MC_DF_STATE, 0x51u);
+            mc_wr32(f + MC_DF_SIZE, (uint32_t)nblocks * MC_BLOCK_SIZE);
+            snprintf((char*)f + MC_DF_NAME, MC_DF_NAME_MAX + 1, "%s", name);
+        } else {
+            mc_wr32(f + MC_DF_STATE, (i == nblocks - 1) ? 0x53u : 0x52u);
+        }
+        if (i + 1 < nblocks)
+            mc_wr16(f + MC_DF_NEXT, (uint16_t)(free_slots[i + 1] - 1));
+        else
+            mc_wr16(f + MC_DF_NEXT, 0xFFFFu);
+        f[MC_DF_CHECKSUM] = frame_checksum(f);
+        memcpy(card + (size_t)free_slots[i] * MC_BLOCK_SIZE,
+               blocks + (size_t)i * MC_BLOCK_SIZE, MC_BLOCK_SIZE);
+    }
+    return 0;
+}
+
+int memcard_import_external(int card, const char *path, int *kind_out,
+                            char *name_out, size_t namecap,
+                            char *err_out, size_t errcap) {
+    FILE* f;
+    uint8_t* buf;
+    long size;
+    size_t nread;
+    int card_off;
+    int nblocks = 0;
+    size_t body_off = 0;
+    char name[MC_DF_NAME_MAX + 1];
+    char dummy_err[1];
+    int rc = -1;
+
+    if (!err_out || errcap == 0) { err_out = dummy_err; errcap = sizeof(dummy_err); }
+    err_out[0] = '\0';
+    if (name_out && namecap) name_out[0] = '\0';
+    if (kind_out) *kind_out = MEMCARD_IMPORT_KIND_CARD;
+    if (card < 0 || card >= MAX_CARDS) {
+        snprintf(err_out, errcap, "Invalid memory-card slot");
+        return -1;
+    }
+    if (!path || !path[0]) {
+        snprintf(err_out, errcap, "No file selected");
+        return -1;
+    }
+    f = fopen(path, "rb");
+    if (!f) {
+        snprintf(err_out, errcap, "Cannot open the selected file");
+        return -1;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); snprintf(err_out, errcap, "Cannot read the selected file"); return -1; }
+    size = ftell(f);
+    if (size <= 0) { fclose(f); snprintf(err_out, errcap, "The selected file is empty"); return -1; }
+    if (size > 8 * 1024 * 1024) {
+        fclose(f);
+        snprintf(err_out, errcap,
+                 "That is a PS2 card (too large); PS1 cards are 128 KB");
+        return -1;
+    }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); snprintf(err_out, errcap, "Cannot read the selected file"); return -1; }
+    buf = (uint8_t*)malloc((size_t)size);
+    if (!buf) { fclose(f); snprintf(err_out, errcap, "Out of memory"); return -1; }
+    nread = fread(buf, 1, (size_t)size, f);
+    fclose(f);
+    if (nread != (size_t)size) {
+        free(buf);
+        snprintf(err_out, errcap, "Cannot read the selected file");
+        return -1;
+    }
+
+    /* 1. Whole card (bare or with a container header). */
+    card_off = mc_find_card_offset(buf, (size_t)size);
+    if (card_off >= 0) {
+        memcpy(cards[card].data, buf + card_off, MEMCARD_SIZE);
+        cards[card].present = 1;
+        cards[card].dirty = 1;
+        memcard_flush(card);
+        if (kind_out) *kind_out = MEMCARD_IMPORT_KIND_CARD;
+        if (name_out && namecap) snprintf(name_out, namecap, "CARD IMAGE");
+        free(buf);
+        return 0;
+    }
+
+    /* 2. .mcs: 128-byte directory frame followed by whole 8KB blocks. */
+    if (size > MC_FRAME_SIZE &&
+        (size - MC_FRAME_SIZE) % MC_BLOCK_SIZE == 0) {
+        const int nb = (int)((size - MC_FRAME_SIZE) / MC_BLOCK_SIZE);
+        const uint32_t fsz = mc_rd32(buf + MC_DF_SIZE);
+        const int body_sc = (size >= MC_FRAME_SIZE + 2 &&
+                             buf[MC_FRAME_SIZE] == 'S' &&
+                             buf[MC_FRAME_SIZE + 1] == 'C');
+        const uint32_t head = mc_rd32(buf + MC_DF_STATE) & 0xF0u;
+        const int head_ok = (head == 0x50u || head == 0x40u);
+        if (nb >= 1 && nb <= MC_MAX_BLOCKS && body_sc && head_ok &&
+            (fsz == 0 || fsz == (uint32_t)nb * MC_BLOCK_SIZE)) {
+            memcpy(name, buf + MC_DF_NAME, MC_DF_NAME_MAX);
+            name[MC_DF_NAME_MAX] = '\0';
+            if (!name[0]) mc_name_from_path(path, name, sizeof(name));
+            nblocks = nb;
+            body_off = MC_FRAME_SIZE;
+        }
+    }
+
+    /* 3. Raw single save: N*8KB blocks starting with a save title frame. */
+    if (nblocks == 0 &&
+        size % MC_BLOCK_SIZE == 0 && size / MC_BLOCK_SIZE >= 1 &&
+        size / MC_BLOCK_SIZE <= MC_MAX_BLOCKS &&
+        buf[0] == 'S' && buf[1] == 'C') {
+        nblocks = (int)(size / MC_BLOCK_SIZE);
+        body_off = 0;
+        mc_name_from_path(path, name, sizeof(name));
+    }
+
+    if (nblocks == 0) {
+        snprintf(err_out, errcap,
+                 "Not a PS1 card image or save file (use .mcd/.mcr/.gme/"
+                 ".vm1/.mcs or a MemcardRex raw save)");
+        free(buf);
+        return -1;
+    }
+
+    /* An unformatted live card would fail the directory walk: start blank. */
+    if (!mc_looks_like_card(cards[card].data, MEMCARD_SIZE))
+        memcard_format(cards[card].data);
+
+    rc = mc_insert_blocks(cards[card].data, name, buf + body_off, nblocks,
+                          err_out, errcap);
+    free(buf);
+    if (rc != 0) return -1;
+
+    cards[card].present = 1;
+    cards[card].dirty = 1;
+    memcard_flush(card);
+    if (kind_out) *kind_out = MEMCARD_IMPORT_KIND_SAVE;
+    if (name_out && namecap) snprintf(name_out, namecap, "%s", name);
+    return 0;
+}

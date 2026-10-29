@@ -39,6 +39,7 @@ enum {
     PSM_ACT_QUICK_LOAD,
     PSM_ACT_SAVE_MENU,
     PSM_ACT_MEMCARDS,
+    PSM_ACT_EXT_LOAD,
     PSM_ACT_DISC,
     PSM_ACT_PAGE_PERF,
     PSM_ACT_QUIT,
@@ -50,9 +51,9 @@ enum {
     /* memory-card page */
     PSM_ACT_MC_FORMAT1,
     PSM_ACT_MC_FORMAT2,
-    PSM_ACT_MC_IMPORT1,
+    PSM_ACT_MC_LOAD1,
     PSM_ACT_MC_EXPORT1,
-    PSM_ACT_MC_IMPORT2,
+    PSM_ACT_MC_LOAD2,
     PSM_ACT_MC_EXPORT2,
     /* video page */
     PSM_ACT_V_MODE,
