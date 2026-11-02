@@ -1213,6 +1213,12 @@ static int s_last_dx, s_last_dy, s_last_dw, s_last_dh;
  * windows otherwise can leave a stale back buffer on screen while vblanks
  * (and FPS) keep advancing — especially on a 2nd+ load of the same slot. */
 static int s_force_present_remaining = 0;
+/* Present-dirty early-out: a static screen never dirties the display region,
+ * so without a bound the window is never re-presented and any surface the
+ * compositor discarded (alt-tab, minimise) stays stale. Cap the streak. */
+static int s_present_skip_streak = 0;
+#define PRESENT_SKIP_MAX 120   /* ~2 s at 60 Hz */
+extern int present_shot_wanted(void);
 
 /* §33 rollback resim hold-last: sticky copy of the last Live present so
  * mid-resim ticks can Swap a frozen frame without reading mutating VRAM.
@@ -1259,6 +1265,7 @@ static int present_dirty_test(int x0, int y0, int x1, int y1) {
 static void present_force_consumed(void) {
     if (s_force_present_remaining > 0)
         s_force_present_remaining--;
+    s_present_skip_streak = 0;
 }
 
 static void hold_ensure_tex(int w, int h) {
@@ -10239,8 +10246,11 @@ static void present_vram_impl(int disp_x, int disp_y, int w, int h, int linear,
         s_last_dw == w && s_last_dh == h &&
         !present_dirty_test(disp_x, disp_y, disp_x + w - 1, disp_y + h - 1) &&
         !ov_needs_present() &&
+        !present_shot_wanted() &&
+        s_present_skip_streak < PRESENT_SKIP_MAX &&
         !psx_present_vsync_owns_cadence() &&
         !gl_renderer_interpolation_owns_cadence()) {
+        s_present_skip_streak++;
         s_probe_skip++;
         gpu_timeline_note(GTL_PRESENT_SKIP, GTL_PATH_VRAM_FBO,
                           (uint32_t)disp_x | ((uint32_t)disp_y << 16));
@@ -10465,8 +10475,11 @@ static int present_wide_fbo_impl(int disp_x, int disp_y, int disp_h, int linear)
         s_last_dw == g_wide_w && s_last_dh == disp_h &&
         !present_dirty_test(0, disp_y, VRAM_W - 1, disp_y + disp_h - 1) &&
         !ov_needs_present() &&
+        !present_shot_wanted() &&
+        s_present_skip_streak < PRESENT_SKIP_MAX &&
         !psx_present_vsync_owns_cadence() &&
         !gl_renderer_interpolation_owns_cadence()) {
+        s_present_skip_streak++;
         s_probe_skip++;
         gpu_timeline_note(GTL_PRESENT_SKIP, GTL_PATH_WIDE_FBO,
                           (uint32_t)disp_x | ((uint32_t)disp_y << 16));

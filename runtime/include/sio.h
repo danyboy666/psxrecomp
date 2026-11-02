@@ -70,6 +70,11 @@ enum {
 #endif
 
 void sio_init(void);
+/* Savestate/rewind restore: bring the shifter, ACK pipeline, card/pad state
+ * machines and IRQ countdowns back to idle so a transfer that was in flight
+ * when the state was captured cannot leave the guest waiting forever. Pad and
+ * card bindings are host state and stay untouched. */
+void sio_resync_after_restore(void);
 
 /* MMIO read/write (0x1F801040-0x1F80104E) */
 uint32_t sio_read(uint32_t addr);

@@ -15,6 +15,7 @@
 #include "psx_netplay_rb.h"
 #include "psx_scheduler.h"
 #include "savestate.h"
+#include "sio.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -554,6 +555,7 @@ static int do_load(CPUState *cpu, uint32_t tick)
     s_last_capture_frame = tick;
     psx_cycles_resync_after_restore(cpu);
     interrupts_resync_after_restore();
+    sio_resync_after_restore();
     cdrom_accelerate_after_savestate();
     psx_frontend_on_savestate_loaded();
     host_osd_push("Rewind loaded", 1200);

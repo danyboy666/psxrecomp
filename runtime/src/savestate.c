@@ -17,6 +17,7 @@
 #include "psx_netplay.h"
 #include "psx_netplay_rb.h"
 #include "psx_scheduler.h"
+#include "sio.h"
 #if defined(PSX_HAS_RECOMP_NET)
 #include "netplay_state_digest.h"
 #endif
@@ -1063,6 +1064,11 @@ void savestate_poll(CPUState* cpu, uint32_t resume_pc) {
              * pre-load host timeline (cycle rewind would otherwise blackout
              * VBlank delivery for however long the user played past the save). */
             interrupts_resync_after_restore();
+            /* Device state machines (SIO shifter/ACK, card protocol) are host
+             * state and were NOT captured; a read that was in flight at save
+             * time otherwise wedges the guest's next card access (DW7's save
+             * menu froze exactly this way). */
+            sio_resync_after_restore();
             /* Collapse restored / imminent CD second-response debt (ReadTOC,
              * Init, seeks) so the picture does not freeze for ~1s after the
              * restored frame presents. */

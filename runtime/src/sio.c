@@ -840,6 +840,18 @@ static int sio_ack_visible_reads = 0;
 #define SIO_CTRL_ACK_IRQ_EN (1 << 12)
 #define SIO_CTRL_SLOT        (1 << 13)
 
+void sio_resync_after_restore(void) {
+    /* Close any in-flight transaction for diagnostics, then perform the same
+     * bus reset a soft reset does. The guest re-issues its transfers after a
+     * restore; leaving a half-finished shift/ACK in the device is what wedged
+     * DW7's church save menu (card reads never completed, screen held). */
+    if (sio_txn_open)
+        txn_close(SIO_TXN_END_ABORT_RESET, (uint8_t)mc_state,
+                  g_debug_current_func_addr);
+    sio_init();
+    fprintf(stderr, "psxrecomp: sio resynced after restore\n");
+}
+
 void sio_init(void) {
     sio_tx_data = 0;
     sio_rx_data = 0xFF;

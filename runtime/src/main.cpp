@@ -2576,6 +2576,14 @@ extern "C" int present_shot_request(const char *path)
 
 /* Backend hook: atomically claim a staged shot (returns 1 and fills `out`),
  * then call present_shot_done(ok) once the PNG is written — or not written. */
+/* Peek (no claim): true while a screenshot is staged. The GL present path
+ * consults this so a shot can never wait on the present-dirty early-out. */
+extern "C" int present_shot_wanted(void)
+{
+    std::lock_guard<std::mutex> lk(s_present_shot_mtx);
+    return s_present_shot_pending ? 1 : 0;
+}
+
 extern "C" int present_shot_take(char *out, int n)
 {
     if (!out || n <= 0) return 0;
@@ -9933,6 +9941,15 @@ static void shortcut_menu_host_pause_loop(void)
             } else if (ev.type == SDL_CONTROLLERDEVICEREMOVED) {
                 close_controller();
                 refresh_player_devices();
+            } else if (ev.type == SDL_EVENT_WINDOW_EXPOSED ||
+                       ev.type == SDL_EVENT_WINDOW_SHOWN ||
+                       ev.type == SDL_EVENT_WINDOW_RESTORED ||
+                       ev.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
+                /* The compositor can discard our surface while the window is
+                 * covered/minimised. The present-dirty early-out would then
+                 * keep showing the last frame: force fresh swaps. */
+                extern void gl_renderer_invalidate_present(void);
+                gl_renderer_invalidate_present();
             } else if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
                 if (shortcut_capture == 2)
                     shortcut_capture_pad_button((int)ev.gbutton.button);
@@ -10155,6 +10172,14 @@ static int debug_toggle_key(int key, char *out, int cap);
 static bool drain_host_events() {
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
+        if (ev.type == SDL_EVENT_WINDOW_EXPOSED ||
+            ev.type == SDL_EVENT_WINDOW_SHOWN ||
+            ev.type == SDL_EVENT_WINDOW_RESTORED ||
+            ev.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
+            /* Surface may have been discarded while covered: repaint. */
+            extern void gl_renderer_invalidate_present(void);
+            gl_renderer_invalidate_present();
+        }
         if (psx_local_mouse_event(ev)) continue;
         /* In-game overlay provider sees events first (host_overlay.h P3). */
         if (psx_host_input_sink_dispatch(&ev)) continue;
