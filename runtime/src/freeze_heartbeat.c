@@ -11,6 +11,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -862,10 +863,33 @@ static void heartbeat_write(void) {
          * activity inside the window rules the spin classification out. */
     }
 
-    if (!s_wedge_classification_paused &&
-        freeze_dump_policy_observe(&s_dump_policy, wedge_kind,
-                                   g_psx_fatal_reason != NULL)) {
+    /* PSX_FREEZE_DUMP_ALL=1 (diagnostic): write a dump for every distinct
+     * spin/storm event instead of the two-slot budget, capped per process so a
+     * pathological session cannot fill the disk. Also suppresses the boot-time
+     * spin classification (overlay autocompile parks the counters for a while
+     * and used to eat the single ordinary slot before the real stall). */
+    static int dump_all = -1;
+    static int dump_all_written;
+    if (dump_all < 0) {
+        const char *e = getenv("PSX_FREEZE_DUMP_ALL");
+        dump_all = (e && *e && *e != '0') ? 1 : 0;
+    }
+    /* Boot/autocompile spin is not the player's stall: never classify it,
+     * not even under PSX_FREEZE_DUMP_ALL. */
+    if (wedge_kind == 5 && frame < 10000u)
+        wedge_kind = 0;
+    int dump_wanted = 0;
+    if (!s_wedge_classification_paused) {
+        if (dump_all && wedge_kind != 0 && dump_all_written < 6) {
+            dump_wanted = 1;
+        } else {
+            dump_wanted = freeze_dump_policy_observe(
+                &s_dump_policy, wedge_kind, g_psx_fatal_reason != NULL);
+        }
+    }
+    if (dump_wanted) {
         s_last_wedge_kind = wedge_kind;
+        if (dump_all) dump_all_written++;
         int written = freeze_dump_write(
             wall, frame, cyc, exc_reentry, cur_fn, last_store,
             i_stat, i_mask, in_exc, total_checks,
