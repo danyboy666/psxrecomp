@@ -9319,8 +9319,14 @@ static void handle_mc_import(int id, const char *json)
     char err_j[512] = "", name_j[256] = "";
     int card = json_get_int(json, "card", 1) - 1;
     int kind = 0;
+    int want = MEMCARD_IMPORT_ANY;
+    char mode[16] = "";
     json_get_str(json, "path", path, sizeof path);
-    int rc = memcard_import_external(card, path, &kind, name, sizeof name,
+    if (json_get_str(json, "mode", mode, sizeof mode)) {
+        if (!strcmp(mode, "save")) want = MEMCARD_IMPORT_SAVE_ONLY;
+        else if (!strcmp(mode, "card")) want = MEMCARD_IMPORT_CARD_ONLY;
+    }
+    int rc = memcard_import_external(card, path, want, &kind, name, sizeof name,
                                      err, sizeof err);
     json_escape_string(err_j, sizeof(err_j), err);
     json_escape_string(name_j, sizeof(name_j), name);

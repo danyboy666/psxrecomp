@@ -70,6 +70,8 @@ void psx_rewind_present_tick(uint32_t now_ms);
 
 /* Bottom-panel ARGB8888 (little-endian). Valid until next rewind call. */
 int  psx_rewind_overlay_image(const uint32_t **pixels, int *w, int *h);
+/* Render the strip at the drawable size (1:1) instead of scaling 640x176. */
+void psx_rewind_set_viewport(int w, int h);
 /* 0..1 slide (0 = off-screen below, 1 = docked). */
 float psx_rewind_slide(void);
 

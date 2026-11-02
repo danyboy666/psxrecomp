@@ -1,6 +1,7 @@
 /* psx_rewind.c — local snap ring + filmstrip overlay. */
 
 #include "psx_rewind.h"
+#include "psx_ui.h"
 
 #include "boot_state.h"
 #include "cdrom.h"
@@ -142,6 +143,7 @@ void psx_rewind_nav_held(int left_down, int right_down, int accept_down,
     (void)cancel_down; (void)now_ms;
 }
 void psx_rewind_present_tick(uint32_t now_ms) { (void)now_ms; }
+void psx_rewind_set_viewport(int w, int h) { (void)w; (void)h; }
 int  psx_rewind_overlay_image(const uint32_t **pixels, int *w, int *h)
 {
     if (pixels) *pixels = NULL;
@@ -182,7 +184,9 @@ static int s_open;
 static float s_slide;
 static uint32_t s_anim_t0;
 static int s_anim_dir; /* +1 opening, -1 closing, 0 idle */
-static uint32_t s_panel[RW_PANEL_W * RW_PANEL_H];
+static uint32_t *s_panel;
+static int s_pw = RW_PANEL_W, s_ph = RW_PANEL_H;
+static int s_view_w, s_view_h;
 static int s_panel_dirty = 1;
 
 static int s_load_pending;
@@ -878,7 +882,7 @@ static void draw_text(uint32_t *dst, int dw, int x0, int y0, const char *s,
     }
 }
 
-static void rasterize_panel(void)
+static void rasterize_panel_legacy(void)
 {
     uint32_t *d = s_panel;
     int i, n, card_w, card_h, gap, x, y, sel_w, sel_h;
@@ -939,6 +943,132 @@ static void rasterize_panel(void)
     s_panel_dirty = 0;
 }
 
+static int ensure_panel_buffer(void)
+{
+    int w = s_view_w > 0 ? s_view_w : RW_PANEL_W;
+    int h = s_view_h > 0 ? s_view_h : RW_PANEL_H;
+    if (w < 320) w = RW_PANEL_W;
+    if (h < 64) h = RW_PANEL_H;
+    if (s_panel && w == s_pw && h == s_ph) return 1;
+    {
+        uint32_t *p = (uint32_t *)realloc(s_panel,
+                                          (size_t)w * (size_t)h * sizeof(uint32_t));
+        if (!p) return 0;
+        s_panel = p;
+        s_pw = w;
+        s_ph = h;
+    }
+    s_panel_dirty = 1;
+    return 1;
+}
+
+static void rasterize_panel_modern(void)
+{
+    PsxUiCanvas c;
+    float s = (float)s_ph / (float)RW_PANEL_H;
+    int W = s_pw, H = s_ph;
+    int x0;
+    int i, n, card_w, card_h, gap, x, y, sel_w, sel_h, origin, center_x;
+    char buf[96], hk[32];
+
+    if (!ensure_panel_buffer()) return;
+    if (s < 0.75f) s = 0.75f;
+    psx_ui_canvas(&c, s_panel, W, H);
+#define S(v) ((int)((float)(v) * s + 0.5f))
+
+    /* Content is uniform-scaled and centred so the strip keeps its design
+     * proportions even though the host stretches it to the window width. */
+    x0 = (W - S(640)) / 2;
+    if (x0 < 0) x0 = 0;
+
+    psx_ui_clear(&c, 0x00000000u);
+    psx_ui_card(&c, 0, 0, W, H, S(16), 0xE80F131Cu, PSX_UI_BORDER_HI, 1);
+    psx_ui_round_rect(&c, 0, -S(16), W, S(16), 0, 0xE80F131Cu);
+
+    /* header */
+    {
+        int ib = S(30);
+        psx_ui_card(&c, x0 + S(12), S(10), ib, ib, S(8), PSX_UI_ELEV,
+                    PSX_UI_BORDER, 1);
+        psx_ui_icon(&c, x0 + S(12), S(10), ib, ib, S(18), PSX_UI_CYAN_SOFT,
+                    0xE9E4u);
+        psx_ui_text(&c, PSX_UI_SANS_SB, S(18), x0 + S(12) + ib + S(10),
+                    psx_ui_baseline_center(PSX_UI_SANS_SB, S(18), S(10) + ib / 2),
+                    PSX_UI_TEXT, "REWIND", 0.2f);
+    }
+    if (s_count) {
+        snprintf(buf, sizeof(buf), "%d / %u", s_sel + 1, (unsigned)s_count);
+        psx_ui_chip(&c, x0 + S(132), S(12), S(26), PSX_UI_CARD_HI,
+                    PSX_UI_BORDER, buf, S(11), PSX_UI_CYAN_SOFT);
+        snprintf(buf, sizeof(buf), "F%u", (unsigned)s_ticks[s_sel]);
+        psx_ui_chip(&c, x0 + S(132) + psx_ui_chip_w(buf, S(11)) + S(48), S(12),
+                    S(26), PSX_UI_CARD_HI, PSX_UI_BORDER, buf, S(11),
+                    PSX_UI_MUTED);
+    } else {
+        psx_ui_text(&c, PSX_UI_MONO_B, S(11), x0 + S(132),
+                    psx_ui_baseline_center(PSX_UI_MONO_B, S(11), S(24)),
+                    PSX_UI_DIM, "NO SNAPSHOTS YET", 1.0f);
+    }
+    host_keymap_label(HOST_KEYMAP_REWIND, hk, sizeof(hk));
+    snprintf(buf, sizeof(buf), "%s MENU", hk[0] ? hk : "F8");
+    psx_ui_chip(&c, x0 + S(640) - S(12) - psx_ui_chip_w(buf, S(11)), S(12),
+                S(26), PSX_UI_CARD_HI, PSX_UI_BORDER, buf, S(11),
+                PSX_UI_MUTED);
+
+    n = (int)s_count;
+    if (n <= 0) { s_panel_dirty = 0; return; }
+
+    card_w = S(96);
+    card_h = S(72);
+    sel_w = S(120);
+    sel_h = S(90);
+    gap = S(10);
+    center_x = x0 + S(640) / 2;
+    origin = center_x - (s_sel * (card_w + gap)) - sel_w / 2;
+
+    y = S(44);
+    for (i = 0; i < n; i++) {
+        int w = (i == s_sel) ? sel_w : card_w;
+        int h = (i == s_sel) ? sel_h : card_h;
+        int yy = (i == s_sel) ? (y - S(8)) : y;
+        x = origin + i * (card_w + gap);
+        if (i > s_sel) x += (sel_w - card_w);
+        if (x + w < x0 || x >= x0 + S(640)) continue;
+        psx_ui_card(&c, x - 2, yy - 2, w + 4, h + 4, S(8),
+                    PSX_UI_CARD, i == s_sel ? PSX_UI_SEL_BORDER : PSX_UI_BORDER,
+                    i == s_sel ? S(2) : 1);
+        psx_ui_blit(&c, x, yy, w, h, s_thumbs[i].px, RW_THUMB_W, RW_THUMB_H);
+        if (i == s_sel)
+            psx_ui_ring(&c, x - 2, yy - 2, w + 4, h + 4, S(8),
+                        0x8800F0FFu, S(5));
+    }
+
+    /* footer hints */
+    {
+        int fy = H - S(30);
+        int px = S(10);
+        const char *hints[3] = { "DPAD  SEEK", "X  LOAD", "O  CLOSE" };
+        int x = x0 + S(12);
+        for (int k = 0; k < 3; k++) {
+            int cw = psx_ui_chip_w(hints[k], px);
+            psx_ui_chip(&c, x, fy, S(22), PSX_UI_CARD_HI, PSX_UI_BORDER,
+                        hints[k], px, PSX_UI_MUTED);
+            x += cw + S(8);
+        }
+    }
+#undef S
+    s_panel_dirty = 0;
+}
+
+void psx_rewind_set_viewport(int w, int h)
+{
+    if (w < 320 || h < 64) return;
+    if (w == s_view_w && h == s_view_h) return;
+    s_view_w = w;
+    s_view_h = h;
+    s_panel_dirty = 1;
+}
+
 int psx_rewind_overlay_image(const uint32_t **pixels, int *w, int *h)
 {
     if (!psx_rewind_needs_present() || s_slide <= 0.01f) {
@@ -947,8 +1077,26 @@ int psx_rewind_overlay_image(const uint32_t **pixels, int *w, int *h)
         if (h) *h = 0;
         return 0;
     }
-    if (s_panel_dirty)
-        rasterize_panel();
+    if (psx_ui_ready()) {
+        if (!ensure_panel_buffer()) {
+            if (pixels) *pixels = NULL;
+            if (w) *w = 0;
+            if (h) *h = 0;
+            return 0;
+        }
+        if (s_panel_dirty) rasterize_panel_modern();
+        if (pixels) *pixels = s_panel;
+        if (w) *w = s_pw;
+        if (h) *h = s_ph;
+        return 1;
+    }
+    if (!ensure_panel_buffer()) {
+        if (pixels) *pixels = NULL;
+        if (w) *w = 0;
+        if (h) *h = 0;
+        return 0;
+    }
+    if (s_panel_dirty) rasterize_panel_legacy();
     if (pixels) *pixels = s_panel;
     if (w) *w = RW_PANEL_W;
     if (h) *h = RW_PANEL_H;

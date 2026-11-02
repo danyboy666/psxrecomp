@@ -9836,18 +9836,24 @@ static void gl_swap_with_osd(void) {
             if (ov_image(2, &px, &ow, &oh) && px) {
                 float slide = ov_rewind_slide();
                 int dw = ww;
-                int dh = (wh * oh) / 480;
+                /* Rendered at the drawable size: draw 1:1 so the strip keeps
+                 * full-resolution text (older builds scaled 640x176 up). */
+                int dh = oh;
                 int vy;
                 if (dh < 8) dh = oh;
                 vy = wh - (int)((float)dh * slide + 0.5f);
                 gl_draw_osd_image(px, ow, oh, dw, dh, 0, vy, ww, wh);
             }
             {
-                /* The in-game shortcut menu renders at the drawable size so it
-                 * composites 1:1 (crisp at 1440p/4K) instead of a 640x480
-                 * bitmap being scaled up. */
+                /* Overlays render at the drawable size so they composite 1:1
+                 * (crisp at 1440p/4K) instead of bitmap scaling. The rewind
+                 * strip keeps the original 640x176 proportions. */
                 extern void psx_shortcut_menu_set_viewport(int w, int h);
+                extern void psx_savestate_menu_set_viewport(int w, int h);
+                extern void psx_rewind_set_viewport(int w, int h);
+                psx_rewind_set_viewport(ww, wh * 176 / 480);
                 psx_shortcut_menu_set_viewport(ww, wh);
+                psx_savestate_menu_set_viewport(ww, wh);
             }
             {
                 /* The in-game shortcut menu renders at the drawable size so it

@@ -51,9 +51,11 @@ enum {
     /* memory-card page */
     PSM_ACT_MC_FORMAT1,
     PSM_ACT_MC_FORMAT2,
-    PSM_ACT_MC_LOAD1,
+    PSM_ACT_MC_CARD1,
+    PSM_ACT_MC_SAVE1,
     PSM_ACT_MC_EXPORT1,
-    PSM_ACT_MC_LOAD2,
+    PSM_ACT_MC_CARD2,
+    PSM_ACT_MC_SAVE2,
     PSM_ACT_MC_EXPORT2,
     /* video page */
     PSM_ACT_V_MODE,

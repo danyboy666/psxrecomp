@@ -13,8 +13,7 @@
 #include <stdlib.h>
 #include <math.h>
 
-#define STB_TRUETYPE_IMPLEMENTATION
-#include "../third_party/stb_truetype.h"
+#include "../third_party/stb_truetype.h"   /* implementation lives in psx_ui.c */
 
 #define PSM_W 640
 #define PSM_H 480

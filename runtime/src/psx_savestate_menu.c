@@ -1,11 +1,18 @@
-/* psx_savestate_menu.c - full-screen user save-state slot browser. */
+/* psx_savestate_menu.c - full-screen save-state slot browser.
+ *
+ * Modern-UI rendering (shared toolkit in psx_ui.c) at the drawable size so
+ * text and thumbnails stay crisp on 1440p/4K. The original 640x480 bitmap
+ * renderer remains as the fallback when the UI fonts are unavailable.
+ */
 
 #include "psx_savestate_menu.h"
 
 #include "host_keymap.h"
+#include "psx_ui.h"
 #include "savestate.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -20,7 +27,7 @@
 #define SSM_THUMB_W 136
 #define SSM_THUMB_H 102
 
-/* Public-domain 8x8 ASCII 32..90 subset from font8x8_basic. */
+/* Public-domain 8x8 ASCII 32..90 subset from font8x8_basic (legacy fallback). */
 static const uint8_t FONT8[59][8] = {
     {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00}, {0x18,0x3C,0x3C,0x18,0x18,0x00,0x18,0x00},
     {0x36,0x36,0x00,0x00,0x00,0x00,0x00,0x00}, {0x36,0x36,0x7F,0x36,0x7F,0x36,0x36,0x00},
@@ -57,10 +64,13 @@ static const uint8_t FONT8[59][8] = {
 static int s_open;
 static int s_selected;
 static int s_dirty = 1;
-static uint32_t s_panel[SSM_W * SSM_H];
+static uint32_t *s_panel;             /* legacy: 640x480, modern: drawable */
+static int s_pw = SSM_W, s_ph = SSM_H;
+static int s_view_w, s_view_h;        /* requested drawable size */
 static uint32_t s_thumbs[SAVESTATE_SLOTS][SAVESTATE_THUMB_W * SAVESTATE_THUMB_H];
 static int s_have_thumb[SAVESTATE_SLOTS];
 
+/* ---------- legacy 8x8 helpers (fallback only) ---------- */
 static void fill_rect(uint32_t *dst, int x0, int y0, int w, int h, uint32_t col)
 {
     int x, y;
@@ -86,12 +96,9 @@ static void fill_disc(uint32_t *dst, int cx, int cy, int r, uint32_t col)
 {
     int x, y;
     const int rr = r * r;
-    for (y = -r; y <= r; y++) {
-        for (x = -r; x <= r; x++) {
-            if (x * x + y * y > rr) continue;
-            fill_rect(dst, cx + x, cy + y, 1, 1, col);
-        }
-    }
+    for (y = -r; y <= r; y++)
+        for (x = -r; x <= r; x++)
+            if (x * x + y * y <= rr) fill_rect(dst, cx + x, cy + y, 1, 1, col);
 }
 
 static void draw_line(uint32_t *dst, int x0, int y0, int x1, int y1,
@@ -103,21 +110,13 @@ static void draw_line(uint32_t *dst, int x0, int y0, int x1, int y1,
     int sy = y0 < y1 ? 1 : -1;
     int err = dx + dy;
     int inset = thickness / 2;
-
     for (;;) {
         fill_rect(dst, x0 - inset, y0 - inset, thickness, thickness, col);
-        if (x0 == x1 && y0 == y1)
-            break;
+        if (x0 == x1 && y0 == y1) break;
         {
             int e2 = err * 2;
-            if (e2 >= dy) {
-                err += dy;
-                x0 += sx;
-            }
-            if (e2 <= dx) {
-                err += dx;
-                y0 += sy;
-            }
+            if (e2 >= dy) { err += dy; x0 += sx; }
+            if (e2 <= dx) { err += dx; y0 += sy; }
         }
     }
 }
@@ -177,8 +176,8 @@ static void draw_text(uint32_t *dst, int x, int y, const char *s,
     }
 }
 
-static void blit_thumb(uint32_t *dst, int x0, int y0, int w, int h,
-                       const uint32_t *src)
+static void blit_thumb_legacy(uint32_t *dst, int x0, int y0, int w, int h,
+                              const uint32_t *src)
 {
     int x, y;
     for (y = 0; y < h; y++) {
@@ -191,6 +190,7 @@ static void blit_thumb(uint32_t *dst, int x0, int y0, int w, int h,
     }
 }
 
+/* ---------- shared ---------- */
 static void format_slot_status(int slot, char *out, size_t cap)
 {
     int64_t mt64 = 0;
@@ -198,7 +198,7 @@ static void format_slot_status(int slot, char *out, size_t cap)
     struct tm tmv;
     if (!out || cap == 0) return;
     if (!savestate_slot_mtime(slot, &mt64)) {
-        snprintf(out, cap, "NEW SLOT");
+        snprintf(out, cap, "EMPTY SLOT");
         return;
     }
     mt = (time_t)mt64;
@@ -207,20 +207,20 @@ static void format_slot_status(int slot, char *out, size_t cap)
 #else
     localtime_r(&mt, &tmv);
 #endif
-    strftime(out, cap, "%Y-%m-%d %H:%M", &tmv);
+    strftime(out, cap, "%Y-%m-%d  %H:%M", &tmv);
 }
 
 static void refresh_thumbs(void)
 {
     int i;
-    for (i = 0; i < SAVESTATE_SLOTS; i++) {
-        s_have_thumb[i] =
-            savestate_read_thumb(i, s_thumbs[i], SAVESTATE_THUMB_W,
-                                 SAVESTATE_THUMB_H);
-    }
+    for (i = 0; i < SAVESTATE_SLOTS; i++)
+        s_have_thumb[i] = savestate_read_thumb(i, s_thumbs[i],
+                                               SAVESTATE_THUMB_W,
+                                               SAVESTATE_THUMB_H);
 }
 
-static void rasterize_panel(void)
+/* ---------- legacy renderer ---------- */
+static void rasterize_panel_legacy(void)
 {
     int i, first;
     char buf[96];
@@ -232,8 +232,7 @@ static void rasterize_panel(void)
     fill_rect(s_panel, 0, 0, SSM_W, 46, 0xFF171B25u);
     draw_text(s_panel, 24, 14, "SAVE STATES", 0xFFFFD24Du, 2);
     host_keymap_label(HOST_KEYMAP_SAVE_STATE_MENU, key, sizeof(key));
-    snprintf(buf, sizeof(buf), "%s MENU",
-             key[0] ? key : "F7");
+    snprintf(buf, sizeof(buf), "%s MENU", key[0] ? key : "F7");
     draw_text(s_panel, 432, 18, buf, 0xFFB8BDC8u, 1);
 
     refresh_thumbs();
@@ -258,8 +257,8 @@ static void rasterize_panel(void)
         snprintf(buf, sizeof(buf), "SLOT %02d", i + 1);
         draw_text(s_panel, SSM_ROWS_X + 18, y + 18, buf, fg, 1);
         if (s_have_thumb[i]) {
-            blit_thumb(s_panel, SSM_ROWS_X + 118, y + 3,
-                       SSM_THUMB_W, SSM_THUMB_H, s_thumbs[i]);
+            blit_thumb_legacy(s_panel, SSM_ROWS_X + 118, y + 3,
+                              SSM_THUMB_W, SSM_THUMB_H, s_thumbs[i]);
         } else {
             fill_rect(s_panel, SSM_ROWS_X + 118, y + 3,
                       SSM_THUMB_W, SSM_THUMB_H, 0xFF242A35u);
@@ -284,9 +283,152 @@ static void rasterize_panel(void)
     draw_text(s_panel, 254, 428, "SAVE", 0xFFE2E5EBu, 1);
     draw_psx_button(s_panel, 328, 424, 'o');
     draw_text(s_panel, 352, 428, "BACK", 0xFFE2E5EBu, 1);
-    draw_text(s_panel, 32, 454, "KEYS: ARROWS SLOT  ENTER/L LOAD  SHIFT+ENTER/S SAVE  ESC BACK",
+    draw_text(s_panel, 32, 454,
+              "KEYS: ARROWS SLOT  ENTER/L LOAD  SHIFT+ENTER/S SAVE  ESC BACK",
               0xFFB8BDC8u, 1);
     s_dirty = 0;
+}
+
+/* ---------- Modern-UI renderer ---------- */
+static int ensure_modern_buffer(void)
+{
+    int w = s_view_w > 0 ? s_view_w : SSM_W;
+    int h = s_view_h > 0 ? s_view_h : SSM_H;
+    if (w < 320 || h < 240) { w = SSM_W; h = SSM_H; }
+    if (s_panel && w == s_pw && h == s_ph) return 1;
+    {
+        uint32_t *p = (uint32_t *)realloc(s_panel,
+                                          (size_t)w * (size_t)h * sizeof(uint32_t));
+        if (!p) return 0;
+        s_panel = p;
+        s_pw = w;
+        s_ph = h;
+    }
+    s_dirty = 1;
+    return 1;
+}
+
+static void rasterize_panel_modern(void)
+{
+    PsxUiCanvas c;
+    float s = psx_ui_scale_for_height(s_ph);
+    int M, W, H, hdr, ftr, rows_y, row_h, gap, i, first;
+    char buf[96];
+    char key[32];
+
+    if (!ensure_modern_buffer()) return;
+    W = s_pw;
+    H = s_ph;
+    psx_ui_canvas(&c, s_panel, W, H);
+#define S(v) ((int)((float)(v) * s + 0.5f))
+
+    psx_ui_clear(&c, PSX_UI_SCRIM);
+    M = S(24);
+    hdr = S(84);
+    ftr = S(64);
+    rows_y = hdr + S(16);
+    gap = S(16);
+    row_h = (H - rows_y - ftr - S(10) - gap * (SSM_VISIBLE_ROWS - 1)) /
+            SSM_VISIBLE_ROWS;
+    if (row_h < S(70)) row_h = S(70);
+
+    /* header */
+    {
+        int ib = S(40);
+        psx_ui_card(&c, M, S(18), ib, ib, S(10), PSX_UI_ELEV, PSX_UI_BORDER, 1);
+        psx_ui_icon(&c, M, S(18), ib, ib, S(22), PSX_UI_CYAN_SOFT, 0xE161u);
+        psx_ui_text(&c, PSX_UI_SANS_SB, S(24), M + ib + S(14),
+                    psx_ui_baseline_center(PSX_UI_SANS_SB, S(24), S(18) + ib / 2),
+                    PSX_UI_TEXT, "SAVE STATES", 0.2f);
+        host_keymap_label(HOST_KEYMAP_SAVE_STATE_MENU, key, sizeof(key));
+        snprintf(buf, sizeof(buf), "%s MENU", key[0] ? key : "F7");
+        psx_ui_chip(&c, W - M - psx_ui_chip_w(buf, S(11)), S(26), S(26),
+                    PSX_UI_CARD_HI, PSX_UI_BORDER, buf, S(11), PSX_UI_CYAN_SOFT);
+    }
+
+    refresh_thumbs();
+    first = s_selected - 1;
+    if (first < 0) first = 0;
+    if (first > SAVESTATE_SLOTS - SSM_VISIBLE_ROWS)
+        first = SAVESTATE_SLOTS - SSM_VISIBLE_ROWS;
+    snprintf(buf, sizeof(buf), "SLOTS %02d-%02d OF %02d",
+             first + 1, first + SSM_VISIBLE_ROWS, SAVESTATE_SLOTS);
+    psx_ui_text(&c, PSX_UI_MONO_B, S(11), M, S(18) + S(52), PSX_UI_MUTED, buf, 2.0f);
+
+    for (i = first; i < first + SSM_VISIBLE_ROWS; i++) {
+        int y = rows_y + (i - first) * (row_h + gap);
+        int sel = (i == s_selected);
+        int thumb_h = row_h - S(16);
+        int thumb_w = thumb_h * 4 / 3;
+        int tx;
+        psx_ui_card(&c, M, y, W - 2 * M, row_h, S(12),
+                    sel ? PSX_UI_SEL_FILL : PSX_UI_CARD,
+                    sel ? PSX_UI_SEL_BORDER : PSX_UI_BORDER, sel ? S(2) : 1);
+        if (sel)
+            psx_ui_ring(&c, M, y, W - 2 * M, row_h, S(12), 0x6600F0FFu, S(6));
+        /* thumbnail frame */
+        tx = M + S(14);
+        psx_ui_card(&c, tx, y + S(8), thumb_w, thumb_h, S(8),
+                    PSX_UI_ELEV, PSX_UI_BORDER, 1);
+        if (s_have_thumb[i]) {
+            psx_ui_blit(&c, tx + 2, y + S(8) + 2, thumb_w - 4, thumb_h - 4,
+                        s_thumbs[i], SAVESTATE_THUMB_W, SAVESTATE_THUMB_H);
+        } else {
+            psx_ui_text(&c, PSX_UI_MONO_B, S(11),
+                        tx + (thumb_w - psx_ui_text_w(PSX_UI_MONO_B, S(11), "NEW", 1.0f)) / 2,
+                        psx_ui_baseline_center(PSX_UI_MONO_B, S(11), y + S(8) + thumb_h / 2),
+                        PSX_UI_DIM, "NEW", 1.0f);
+        }
+        {
+            int lx = tx + thumb_w + S(18);
+            int lpx = S(15);
+            snprintf(buf, sizeof(buf), "SLOT %02d", i + 1);
+            psx_ui_text(&c, sel ? PSX_UI_SANS_SB : PSX_UI_SANS_R, lpx, lx,
+                        psx_ui_baseline_center(PSX_UI_SANS_SB, lpx, y + row_h / 2 - S(12)),
+                        sel ? 0xFFFFFFFFu : PSX_UI_TEXT, buf, 0.2f);
+            format_slot_status(i, buf, sizeof(buf));
+            psx_ui_text(&c, PSX_UI_MONO_R, S(11), lx,
+                        psx_ui_baseline_center(PSX_UI_MONO_R, S(11), y + row_h / 2 + S(14)),
+                        s_have_thumb[i] ? PSX_UI_MUTED : PSX_UI_DIM, buf, 1.0f);
+        }
+        if (sel) {
+            const char *tag = "SELECTED";
+            int tw = psx_ui_chip_w(tag, S(10));
+            psx_ui_chip(&c, W - M - S(14) - tw,
+                        y + row_h / 2 - S(13), S(26), 0x3300F0FFu,
+                        PSX_UI_CYAN, tag, S(10), PSX_UI_CYAN_SOFT);
+        }
+    }
+
+    /* footer */
+    {
+        int fy = H - ftr;
+        psx_ui_rect(&c, 0, fy, W, ftr, 0xCC0A0E17u);
+        {
+            int x = M;
+            const char *hints[3] = { "ENTER/X  LOAD", "S/SQUARE  SAVE", "ESC/B  CLOSE" };
+            int px = S(11);
+            for (int k = 0; k < 3; k++) {
+                int cw = psx_ui_chip_w(hints[k], px);
+                psx_ui_chip(&c, x, fy + (ftr - S(26)) / 2, S(26),
+                            PSX_UI_CARD_HI, PSX_UI_BORDER, hints[k], px,
+                            PSX_UI_MUTED);
+                x += cw + S(10);
+            }
+        }
+    }
+#undef S
+    s_dirty = 0;
+}
+
+/* ---------- public ---------- */
+void psx_savestate_menu_set_viewport(int w, int h)
+{
+    if (w < 320 || h < 240) return;
+    if (w == s_view_w && h == s_view_h) return;
+    s_view_w = w;
+    s_view_h = h;
+    s_dirty = 1;
 }
 
 void psx_savestate_menu_set_state(int open, int selected_slot)
@@ -317,8 +459,27 @@ int psx_savestate_menu_overlay_image(const uint32_t **pixels, int *w, int *h)
         if (h) *h = 0;
         return 0;
     }
-    if (s_dirty)
-        rasterize_panel();
+    if (psx_ui_ready()) {
+        if (!ensure_modern_buffer()) {
+            if (pixels) *pixels = NULL;
+            if (w) *w = 0;
+            if (h) *h = 0;
+            return 0;
+        }
+        if (s_dirty) rasterize_panel_modern();
+        if (pixels) *pixels = s_panel;
+        if (w) *w = s_pw;
+        if (h) *h = s_ph;
+        return 1;
+    }
+    if (!s_panel) {
+        s_panel = (uint32_t *)malloc((size_t)SSM_W * SSM_H * sizeof(uint32_t));
+        if (!s_panel) return 0;
+        s_pw = SSM_W;
+        s_ph = SSM_H;
+        s_dirty = 1;
+    }
+    if (s_dirty) rasterize_panel_legacy();
     if (pixels) *pixels = s_panel;
     if (w) *w = SSM_W;
     if (h) *h = SSM_H;

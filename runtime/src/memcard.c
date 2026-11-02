@@ -547,7 +547,7 @@ static int mc_insert_blocks(uint8_t* card, const char* name,
     return 0;
 }
 
-int memcard_import_external(int card, const char *path, int *kind_out,
+int memcard_import_external(int card, const char *path, int want, int *kind_out,
                             char *name_out, size_t namecap,
                             char *err_out, size_t errcap) {
     FILE* f;
@@ -600,6 +600,12 @@ int memcard_import_external(int card, const char *path, int *kind_out,
 
     /* 1. Whole card (bare or with a container header). */
     card_off = mc_find_card_offset(buf, (size_t)size);
+    if (card_off >= 0 && want == MEMCARD_IMPORT_SAVE_ONLY) {
+        free(buf);
+        snprintf(err_out, errcap,
+                 "That is a memory card image - use MEMORY CARDS to load it");
+        return -1;
+    }
     if (card_off >= 0) {
         memcpy(cards[card].data, buf + card_off, MEMCARD_SIZE);
         cards[card].present = 1;
@@ -639,6 +645,13 @@ int memcard_import_external(int card, const char *path, int *kind_out,
         nblocks = (int)(size / MC_BLOCK_SIZE);
         body_off = 0;
         mc_name_from_path(path, name, sizeof(name));
+    }
+
+    if (nblocks > 0 && want == MEMCARD_IMPORT_CARD_ONLY) {
+        free(buf);
+        snprintf(err_out, errcap,
+                 "That is a single save - use LOAD EXTERNAL SAVE for it");
+        return -1;
     }
 
     if (nblocks == 0) {

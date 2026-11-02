@@ -530,7 +530,7 @@ void host_osd_draw_sdl(struct SDL_Renderer *renderer) {
             sdl_logical_size(renderer, &lw, &lh);
             slide = psx_rewind_slide();
             dw = lw;
-            dh = (lh * h) / 480;
+            dh = h;   /* native strip (1:1) */
             if (dh < 8) dh = h;
             y = lh - (int)((float)dh * slide + 0.5f);
             sdl_blit_argb(renderer, &s_sdl_rw_tex, &s_sdl_rw_tw, &s_sdl_rw_th,
@@ -542,6 +542,8 @@ void host_osd_draw_sdl(struct SDL_Renderer *renderer) {
             int lw = 640, lh = 480;
             sdl_logical_size(renderer, &lw, &lh);
             psx_shortcut_menu_set_viewport(lw, lh);
+            psx_savestate_menu_set_viewport(lw, lh);
+            psx_rewind_set_viewport(lw, lh * 176 / 480);
         }
         if (psx_shortcut_menu_overlay_image(&px, &w, &h) && px) {
             int lw = 640, lh = 480;

@@ -82,6 +82,14 @@ enum {
     MEMCARD_IMPORT_KIND_SAVE = 1    /* one save inserted into a free slot */
 };
 
+/* What the caller wants to accept. "Load external save" is for individual
+ * saves (raw/.mcs); whole card images have their own memory-card action. */
+enum {
+    MEMCARD_IMPORT_ANY = 0,
+    MEMCARD_IMPORT_SAVE_ONLY = 1,
+    MEMCARD_IMPORT_CARD_ONLY = 2
+};
+
 /* Import a PS1 memory-card image or a single save file into `card`.
  *
  * Whole cards (detected by the "MC" frame magic, with or without a small
@@ -93,7 +101,7 @@ enum {
  * Returns 0 on success and sets *kind_out to MEMCARD_IMPORT_KIND_*;
  * *name_out receives the inserted save name (or "CARD IMAGE" for a card).
  * Returns -1 with a user-facing reason in err_out on failure. */
-int memcard_import_external(int card, const char *path, int *kind_out,
+int memcard_import_external(int card, const char *path, int want, int *kind_out,
                             char *name_out, size_t namecap,
                             char *err_out, size_t errcap);
 

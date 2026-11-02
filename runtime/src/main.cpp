@@ -39,6 +39,7 @@
 #include "psx_rewind.h"
 #include "psx_savestate_menu.h"
 #include "psx_shortcut_menu.h"
+#include "psx_ui.h"
 #include "host_osd.h"
 #include "local_mouse_sdl.h"
 #include "pad_external_input.h"
@@ -8982,7 +8983,7 @@ static unsigned shortcut_video_apply_p4(void)
 
 /* ---- memory-card helpers (see below the pause loop) ---- */
 static void shortcut_mc_format(int slot);
-static void shortcut_mc_import(int slot);
+static void shortcut_mc_import(int slot, int want);
 static void shortcut_mc_export(int slot);
 
 /* ---- row builders ---- */
@@ -9120,8 +9121,10 @@ static void shortcut_build_rows(int page)
         rows[n++] = { "CARD 1 (SLOT 1)", mc0, PSM_ACT_NONE, 0 };
         rows[n++] = { "CARD 2 (SLOT 2)", mc1, PSM_ACT_NONE, 0 };
         rows[n++] = { "DW7 LOADS SAVES ONLY FROM THE TITLE SCREEN", NULL, PSM_ACT_NONE, 0 };
-        rows[n++] = { "LOAD SAVE OR CARD IMAGE -> CARD 1...", NULL, PSM_ACT_MC_LOAD1, 1 };
-        rows[n++] = { "LOAD SAVE OR CARD IMAGE -> CARD 2...", NULL, PSM_ACT_MC_LOAD2, 1 };
+        rows[n++] = { "LOAD EXTERNAL SAVE -> CARD 1...", NULL, PSM_ACT_MC_SAVE1, 1 };
+        rows[n++] = { "LOAD EXTERNAL SAVE -> CARD 2...", NULL, PSM_ACT_MC_SAVE2, 1 };
+        rows[n++] = { "IMPORT CARD IMAGE -> CARD 1...", NULL, PSM_ACT_MC_CARD1, 1 };
+        rows[n++] = { "IMPORT CARD IMAGE -> CARD 2...", NULL, PSM_ACT_MC_CARD2, 1 };
         rows[n++] = { "SAVE CARD 1 TO FILE...", NULL, PSM_ACT_MC_EXPORT1, 1 };
         rows[n++] = { "SAVE CARD 2 TO FILE...", NULL, PSM_ACT_MC_EXPORT2, 1 };
         rows[n++] = { "FORMAT CARD 1 (ERASES ALL SAVES)", NULL, PSM_ACT_MC_FORMAT1, 1 };
@@ -9496,12 +9499,14 @@ static void shortcut_menu_activate(void)
         std::exit(0);
         break;
 
-    case PSM_ACT_EXT_LOAD: shortcut_mc_import(0); shortcut_build_rows(PSM_PAGE_GAME); break;
+    case PSM_ACT_EXT_LOAD: shortcut_mc_import(0, MEMCARD_IMPORT_SAVE_ONLY); shortcut_build_rows(PSM_PAGE_GAME); break;
     case PSM_ACT_MC_FORMAT1: shortcut_mc_format(0); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
     case PSM_ACT_MC_FORMAT2: shortcut_mc_format(1); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
-    case PSM_ACT_MC_LOAD1: shortcut_mc_import(0); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
+    case PSM_ACT_MC_SAVE1: shortcut_mc_import(0, MEMCARD_IMPORT_SAVE_ONLY); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
+    case PSM_ACT_MC_SAVE2: shortcut_mc_import(1, MEMCARD_IMPORT_SAVE_ONLY); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
+    case PSM_ACT_MC_CARD1: shortcut_mc_import(0, MEMCARD_IMPORT_CARD_ONLY); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
+    case PSM_ACT_MC_CARD2: shortcut_mc_import(1, MEMCARD_IMPORT_CARD_ONLY); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
     case PSM_ACT_MC_EXPORT1: shortcut_mc_export(0); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
-    case PSM_ACT_MC_LOAD2: shortcut_mc_import(1); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
     case PSM_ACT_MC_EXPORT2: shortcut_mc_export(1); shortcut_build_rows(PSM_PAGE_MEMCARDS); break;
 
     case PSM_ACT_V_MODE: {
@@ -9899,7 +9904,7 @@ static int shortcut_pick_file(int save, const char *defname, char *out, size_t c
     return 1;
 }
 
-static void shortcut_mc_import(int slot)
+static void shortcut_mc_import(int slot, int want)
 {
     char path[1024], err[256], name[64], msg[256];
     int kind = MEMCARD_IMPORT_KIND_CARD;
@@ -9907,7 +9912,7 @@ static void shortcut_mc_import(int slot)
         host_osd_push("Import cancelled", 1200);
         return;
     }
-    if (memcard_import_external(slot, path, &kind, name, sizeof(name),
+    if (memcard_import_external(slot, path, want, &kind, name, sizeof(name),
                                 err, sizeof(err)) != 0) {
         std::snprintf(msg, sizeof(msg), "Import failed: %s",
                       err[0] ? err : "unknown error");
@@ -22144,6 +22149,8 @@ session_reboot:
     (void)fmv_external_init(exe_dir_from_argv(argv[0]).string().c_str());
     psx_shortcut_menu_init((exe_dir_from_argv(argv[0]) / "assets" / "menu")
                                .string().c_str());
+    psx_ui_init((exe_dir_from_argv(argv[0]) / "assets" / "menu")
+                    .string().c_str());
     fmv_external_set_enabled(g_video_fmv_mode != 0);
     fmv_external_set_interp(g_video_fmv_mode == 2);
     /* Optional user gamepad DB for pads outside SDL's built-in map. SDL3 ships
