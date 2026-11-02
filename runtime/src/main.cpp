@@ -3491,6 +3491,98 @@ static std::filesystem::path resolve_bios_for_runtime(const char* requested,
     }
 }
 
+
+/* ---- disc folder auto-detection -----------------------------------------
+ * Drop an image into <exe>/disc (or the game directory above an out-of-tree
+ * build) and the runtime mounts it without showing the file picker. Only
+ * real disc images are considered; prepared game EXEs and BIOS files that
+ * live in the same folder are ignored. */
+static std::string lower_ascii(std::string v) {
+    for (char& c : v) {
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    }
+    return v;
+}
+
+static bool is_disc_image_name(const std::filesystem::path& p) {
+    const std::string ext = lower_ascii(p.extension().string());
+    return ext == ".cue" || ext == ".chd" || ext == ".iso" || ext == ".img" ||
+           ext == ".car" || ext == ".bin";
+}
+
+static std::vector<std::filesystem::path> scan_disc_folder(
+        const std::filesystem::path& dir) {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> found;
+    std::error_code ec;
+
+    if (dir.empty() || !fs::is_directory(dir, ec)) return found;
+    for (fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end; it.increment(ec)) {
+        std::error_code fec;
+        if (!it->is_regular_file(fec)) continue;
+        if (!is_disc_image_name(it->path())) continue;
+        found.push_back(it->path());
+    }
+    std::sort(found.begin(), found.end(), [](const fs::path& a, const fs::path& b) {
+        return lower_ascii(a.filename().string()) < lower_ascii(b.filename().string());
+    });
+    /* A .cue already names its tracks: drop a .bin that sits beside it so the
+     * roster stays one entry per disc. */
+    if (found.size() > 1) {
+        std::vector<fs::path> filtered;
+        for (const auto& p : found) {
+            if (lower_ascii(p.extension().string()) == ".bin") {
+                bool covered = false;
+                for (const auto& q : found) {
+                    if (lower_ascii(q.extension().string()) == ".cue" &&
+                        lower_ascii(q.stem().string()) == lower_ascii(p.stem().string())) {
+                        covered = true;
+                        break;
+                    }
+                }
+                if (covered) continue;
+            }
+            filtered.push_back(p);
+        }
+        found.swap(filtered);
+    }
+    return found;
+}
+
+/* disc/ next to the exe, then each game-directory parent (out-of-tree build:
+ * build-release-win/ -> repo/disc). Bounded so a deep install never walks the
+ * whole filesystem. */
+static std::vector<std::filesystem::path> disc_folder_candidates(const char* argv0) {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> dirs;
+    std::error_code ec;
+    fs::path base = exe_dir_from_argv(argv0);
+    for (int up = 0; up < 3 && !base.empty(); ++up) {
+        fs::path d = base;
+        for (int i = 0; i < up; ++i) d = d.parent_path();
+        if (d.empty()) break;
+        fs::path cand = d / "disc";
+        if (fs::is_directory(cand, ec)) dirs.push_back(cand);
+    }
+    return dirs;
+}
+
+/* First image in the disc folder that passes the same checks as a picker
+ * selection. Returns empty when nothing usable is there. */
+static std::filesystem::path find_disc_in_folders(const char* argv0,
+                                                  const std::string& game_id) {
+    for (const auto& dir : disc_folder_candidates(argv0)) {
+        for (const auto& img : scan_disc_folder(dir)) {
+            std::error_code ec;
+            if (!std::filesystem::exists(img, ec)) continue;
+            std::filesystem::path cand = normalize_disc_path_for_launch(img);
+            if (validate_disc_for_launch(cand, game_id)) return cand;
+        }
+    }
+    return {};
+}
+
 static std::filesystem::path resolve_disc_for_runtime(const std::filesystem::path& config_disc,
                                                       const char* disc_override,
                                                       const std::string& game_id,
@@ -3522,6 +3614,17 @@ static std::filesystem::path resolve_disc_for_runtime(const std::filesystem::pat
     if (!cached.empty() && std::filesystem::exists(cached) &&
         validate_disc_for_launch(cached, game_id)) {
         return cached;
+    }
+
+    /* Disc folder: the player just drops the image into disc/ and launches. */
+    {
+        std::filesystem::path from_folder = find_disc_in_folders(argv0, game_id);
+        if (!from_folder.empty()) {
+            write_cached_path(argv0, "disc.cfg", from_folder);
+            std::fprintf(stdout, "psxrecomp: disc folder auto-detect: %s\n",
+                         from_folder.string().c_str());
+            return from_folder;
+        }
     }
 
     // Go straight to the native picker. A preliminary modal was redundant,
@@ -19079,6 +19182,21 @@ int main(int argc, char** argv) {
             PSXRecompV4::mod_runtime_set_netplay_content_negotiation(
                 g_netplay_content_negotiation != 0);
             game_discs = gc.discs;
+            /* No roster in game.toml (normal for a release package): take the
+             * images the player dropped into disc/ so boot and CHANGE DISC
+             * both see them, in filename order (Disc 1 first). */
+            if (game_discs.empty()) {
+                for (const auto& dir : disc_folder_candidates(argv[0])) {
+                    std::vector<std::filesystem::path> list = scan_disc_folder(dir);
+                    if (!list.empty()) {
+                        game_discs = std::move(list);
+                        std::fprintf(stdout,
+                            "psxrecomp: disc folder roster: %d image(s) in %s\n",
+                            (int)game_discs.size(), dir.string().c_str());
+                        break;
+                    }
+                }
+            }
             /* Per-disc serial gate, shared by the launch-time disc check and
              * the launcher's disc verdict. Keyed by the image's uppercased
              * stem so a .cue and its .bin agree. */
@@ -19098,7 +19216,8 @@ int main(int argc, char** argv) {
                 g_disc_netplay_fps[uppercase_ascii(gc.discs[i].stem().string())] =
                     gc.netplay_required_disc_fps[i];
             }
-            if (!gc.discs.empty()) resolved_disc = gc.discs.front();
+            if (!game_discs.empty() && resolved_disc.empty())
+                resolved_disc = game_discs.front();
             if (gc.runtime.has_memcard_dir)  memcard_dir   = gc.runtime.memcard_dir;
             if (gc.runtime.has_window_title) window_title  = gc.runtime.window_title;
             if (gc.runtime.has_debug_port)   debug_port    = gc.runtime.debug_port;

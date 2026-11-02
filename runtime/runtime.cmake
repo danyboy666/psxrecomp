@@ -1850,6 +1850,11 @@ function(psxrecomp_add_runtime_target target)
                 # a shell, which cannot round-trip the executable's quoted
                 # string definitions (notably the pipe-separated BIOS stems).
                 add_library(${target}_app_icon OBJECT "${_psxrt_rc}")
+                # The .rc text only names the icon; depend on the icon itself
+                # so replacing assets/psxrecomp.ico rebuilds the resource
+                # instead of keeping the previously embedded icon.
+                set_source_files_properties("${_psxrt_rc}" PROPERTIES
+                    OBJECT_DEPENDS "${PSXRT_APP_ICON}")
                 target_sources(${target} PRIVATE $<TARGET_OBJECTS:${target}_app_icon>)
                 message(STATUS "psxrecomp ${target}: APP_ICON=${PSXRT_APP_ICON} (RC=${CMAKE_RC_COMPILER})")
             else()
