@@ -124,8 +124,16 @@ static int    s_sym_initialized = 0;
  *
  * Window = 20 ticks = 2.0 sec. Long enough that legitimate startup
  * activity (boot, FMV decode, save load) doesn't trip it; short enough
- * that real wedges dump within seconds. */
+ * that real wedges dump within seconds.
+ *
+ * Kind 5 (logical spin) uses a longer window: scripted frame waits (e.g.
+ * DW7's EXP award waits on its frame counter) legitimately park in a tight
+ * read loop for several seconds while frames advance. Classifying at 2 s
+ * wrote a dump mid-wait; the legacy 50-80 MB dump then blocked the
+ * emulation thread long enough to look like a hard freeze. Six seconds
+ * clears normal scripted waits while still catching real spins. */
 #define WEDGE_WINDOW_TICKS 20u
+#define WEDGE_SPIN_WINDOW_TICKS 60u
 #define WEDGE_EXC_REENTRY_PER_FRAME_THRESHOLD 20000u /* ~10x chronic 2K/frame */
 #define WEDGE_SLOW_FRAMES_MAX_DELTA 10u   /* <5 fps avg over the 2s window */
 
@@ -143,11 +151,34 @@ static int    s_sym_initialized = 0;
 #define DUMP_CAP_FN_ENTRY      65536u
 #define DUMP_CAP_DIRTY_BLOCK  262144u
 
+/* Default automatic dumps are small: enough context to diagnose a report
+ * without writing tens of MB on the emulation thread (that write is itself
+ * a multi-second stall on a player's machine). Set PSX_FREEZE_DUMP_FULL=1
+ * for the full diagnostic window. PSX_FREEZE_DUMP_ALL still controls the
+ * number of events captured, not their size. */
+#define DUMP_CAP_WTRACE_ALL_SMALL    4096u
+#define DUMP_CAP_WTRACE_SMALL        4096u
+#define DUMP_CAP_FRAME_HISTORY_SMALL  240u
+#define DUMP_CAP_SIO_PC_SMALL        2048u
+#define DUMP_CAP_THREAD_TRACE_SMALL  1024u
+#define DUMP_CAP_RESTORE_TRACE_SMALL 1024u
+#define DUMP_CAP_FN_ENTRY_SMALL      4096u
+#define DUMP_CAP_DIRTY_BLOCK_SMALL   4096u
+
+static int dump_full_enabled(void) {
+    static int full = -1;
+    if (full < 0) {
+        const char *e = getenv("PSX_FREEZE_DUMP_FULL");
+        full = (e && *e && *e != '0') ? 1 : 0;
+    }
+    return full;
+}
+
 /* Pre-freeze history ring. Each entry = a snapshot taken at one heartbeat
  * tick (~100 ms). When the runtime freezes, all the "now" values stop
  * advancing but the past N entries still show what state it was in for
  * the seconds leading up to the stall. RING_CAP * 100ms = window length. */
-#define RING_CAP 64
+#define RING_CAP 128
 typedef struct {
     uint64_t frame_count;
     uint64_t psx_cycle_count;
@@ -541,6 +572,16 @@ static int freeze_dump_write(long long wall, uint64_t frame, uint64_t cyc,
     static char io_buf[1 << 16];
     setvbuf(f, io_buf, _IOFBF, sizeof(io_buf));
 
+    const int full = dump_full_enabled();
+    const uint32_t cap_wtrace_all   = full ? DUMP_CAP_WTRACE_ALL   : DUMP_CAP_WTRACE_ALL_SMALL;
+    const uint32_t cap_wtrace       = full ? DUMP_CAP_WTRACE       : DUMP_CAP_WTRACE_SMALL;
+    const uint32_t cap_frame_hist   = full ? DUMP_CAP_FRAME_HISTORY : DUMP_CAP_FRAME_HISTORY_SMALL;
+    const uint32_t cap_sio_pc       = full ? DUMP_CAP_SIO_PC       : DUMP_CAP_SIO_PC_SMALL;
+    const uint32_t cap_thread       = full ? DUMP_CAP_THREAD_TRACE : DUMP_CAP_THREAD_TRACE_SMALL;
+    const uint32_t cap_restore      = full ? DUMP_CAP_RESTORE_TRACE : DUMP_CAP_RESTORE_TRACE_SMALL;
+    const uint32_t cap_fn_entry     = full ? DUMP_CAP_FN_ENTRY     : DUMP_CAP_FN_ENTRY_SMALL;
+    const uint32_t cap_dirty_block  = full ? DUMP_CAP_DIRTY_BLOCK  : DUMP_CAP_DIRTY_BLOCK_SMALL;
+
     fprintf(f,
         "{\n"
         "  \"backend\":\"%s\",\n"
@@ -607,14 +648,14 @@ static int freeze_dump_write(long long wall, uint64_t frame, uint64_t cyc,
         (wedge_kind == 3) ? "slow_frames" :
         (wedge_kind == 4) ? "fatal" :
         (wedge_kind == 5) ? "spin_freeze" : "unknown",
-        (unsigned)DUMP_CAP_WTRACE_ALL,
-        (unsigned)DUMP_CAP_WTRACE,
-        (unsigned)DUMP_CAP_FRAME_HISTORY,
-        (unsigned)DUMP_CAP_SIO_PC,
-        (unsigned)DUMP_CAP_THREAD_TRACE,
-        (unsigned)DUMP_CAP_RESTORE_TRACE,
-        (unsigned)DUMP_CAP_FN_ENTRY,
-        (unsigned)DUMP_CAP_DIRTY_BLOCK);
+        (unsigned)cap_wtrace_all,
+        (unsigned)cap_wtrace,
+        (unsigned)cap_frame_hist,
+        (unsigned)cap_sio_pc,
+        (unsigned)cap_thread,
+        (unsigned)cap_restore,
+        (unsigned)cap_fn_entry,
+        (unsigned)cap_dirty_block);
 
     fputs("  \"heartbeat_ring\":[\n", f);
     uint32_t avail = s_ring_count;
@@ -644,35 +685,35 @@ static int freeze_dump_write(long long wall, uint64_t frame, uint64_t cyc,
     fputs("  ],\n", f);
 
     fputs("  \"wtrace_all\":", f);
-    debug_server_freeze_dump_wtrace_all_json(f, DUMP_CAP_WTRACE_ALL);
+    debug_server_freeze_dump_wtrace_all_json(f, cap_wtrace_all);
     fputs(",\n", f);
 
     fputs("  \"wtrace\":", f);
-    debug_server_freeze_dump_wtrace_json(f, DUMP_CAP_WTRACE);
+    debug_server_freeze_dump_wtrace_json(f, cap_wtrace);
     fputs(",\n", f);
 
     fputs("  \"frame_history\":", f);
-    debug_server_freeze_dump_frame_history_json(f, DUMP_CAP_FRAME_HISTORY);
+    debug_server_freeze_dump_frame_history_json(f, cap_frame_hist);
     fputs(",\n", f);
 
     fputs("  \"sio_pc_trace\":", f);
-    debug_server_freeze_dump_sio_pc_json(f, DUMP_CAP_SIO_PC);
+    debug_server_freeze_dump_sio_pc_json(f, cap_sio_pc);
     fputs(",\n", f);
 
     fputs("  \"thread_trace\":", f);
-    debug_server_freeze_dump_thread_trace_json(f, DUMP_CAP_THREAD_TRACE);
+    debug_server_freeze_dump_thread_trace_json(f, cap_thread);
     fputs(",\n", f);
 
     fputs("  \"restore_trace\":", f);
-    debug_server_freeze_dump_restore_trace_json(f, DUMP_CAP_RESTORE_TRACE);
+    debug_server_freeze_dump_restore_trace_json(f, cap_restore);
     fputs(",\n", f);
 
     fputs("  \"fn_entry\":", f);
-    debug_server_freeze_dump_fn_entry_json(f, DUMP_CAP_FN_ENTRY);
+    debug_server_freeze_dump_fn_entry_json(f, cap_fn_entry);
     fputs(",\n", f);
 
     fputs("  \"dirty_block\":", f);
-    debug_server_freeze_dump_dirty_block_json(f, DUMP_CAP_DIRTY_BLOCK);
+    debug_server_freeze_dump_dirty_block_json(f, cap_dirty_block);
     fputs(",\n", f);
 
 #ifdef _WIN32
@@ -843,11 +884,18 @@ static void heartbeat_write(void) {
          * this specific to a guest spin loop — a legitimate long native
          * compute would still move last_store_pc, and any interpreted/overlay
          * work would advance dirty_insns. Checked only when frames are
-         * advancing healthily (kinds 1/2/3 take precedence below). */
-        int logic_pinned =
-            (s_ring[newest_idx].current_func    == s_ring[oldest_idx].current_func) &&
-            (s_ring[newest_idx].last_store_pc   == s_ring[oldest_idx].last_store_pc) &&
-            (s_ring[newest_idx].dirty_ram_insns == s_ring[oldest_idx].dirty_ram_insns);
+         * advancing healthily (kinds 1/2/3 take precedence below), and over
+         * the longer spin window so scripted multi-second frame waits do not
+         * trip it. */
+        int logic_pinned = 0;
+        if (s_ring_count >= WEDGE_SPIN_WINDOW_TICKS) {
+            uint32_t spin_oldest_idx =
+                (s_ring_head + RING_CAP - WEDGE_SPIN_WINDOW_TICKS) % RING_CAP;
+            logic_pinned =
+                (s_ring[newest_idx].current_func    == s_ring[spin_oldest_idx].current_func) &&
+                (s_ring[newest_idx].last_store_pc   == s_ring[spin_oldest_idx].last_store_pc) &&
+                (s_ring[newest_idx].dirty_ram_insns == s_ring[spin_oldest_idx].dirty_ram_insns);
+        }
 
         if (frame_delta == 0)
             wedge_kind = 1;
