@@ -135,6 +135,7 @@ extern "C" uint32_t g_guest_last_store_addr, g_guest_last_store_val;
 #include "disc_identity.h"
 #include "sbi_setup.h"
 #include "disc_path.h"
+#include "cue_sheet.h"       /* roster: a .cue already names its payload files */
 #include "iso_reader.h"      /* text-image guard: extract the boot EXE from the disc */
 #include "psx_keybinds.h"
 #include "host_overlay.h"
@@ -3535,23 +3536,64 @@ static std::vector<std::filesystem::path> scan_disc_folder(
     std::sort(found.begin(), found.end(), [](const fs::path& a, const fs::path& b) {
         return lower_ascii(a.filename().string()) < lower_ascii(b.filename().string());
     });
-    /* A .cue already names its tracks: drop a .bin that sits beside it so the
-     * roster stays one entry per disc. */
+    /* A .cue already names the files that carry its tracks: drop every sibling
+     * image the sheet covers so the roster stays one entry per disc. Redump
+     * sets keep one .bin per cue, but converted/patched sets also leave a full
+     * .iso beside the .cue; the old same-stem-only rule listed that .iso as a
+     * second "disc" and pushed the real Disc 2 out of the first two slots.
+     * When a cue cannot be parsed, keep the historical same-stem fallback. */
     if (found.size() > 1) {
+        struct ParsedCue {
+            fs::path              path;
+            bool                  opened = false;
+            std::vector<fs::path> payloads;
+        };
+        std::vector<ParsedCue> cues;
+        for (const auto& p : found) {
+            if (lower_ascii(p.extension().string()) != ".cue") continue;
+            ParsedCue pc;
+            pc.path = p;
+            const auto sheet = PSXRecompV4::parse_cue_sheet(p);
+            pc.opened = sheet.opened;
+            if (sheet.opened) {
+                for (const auto& ref : sheet.files)
+                    if (ref.exists) pc.payloads.push_back(ref.path);
+            }
+            cues.push_back(std::move(pc));
+        }
+        auto same_file = [](const fs::path& a, const fs::path& b) {
+            std::error_code ea, eb;
+            const fs::path ca = fs::weakly_canonical(a, ea);
+            const fs::path cb = fs::weakly_canonical(b, eb);
+            return (ea ? a.lexically_normal() : ca) ==
+                   (eb ? b.lexically_normal() : cb);
+        };
         std::vector<fs::path> filtered;
         for (const auto& p : found) {
-            if (lower_ascii(p.extension().string()) == ".bin") {
-                bool covered = false;
-                for (const auto& q : found) {
-                    if (lower_ascii(q.extension().string()) == ".cue" &&
-                        lower_ascii(q.stem().string()) == lower_ascii(p.stem().string())) {
+            if (lower_ascii(p.extension().string()) == ".cue") {
+                filtered.push_back(p);
+                continue;
+            }
+            bool covered = false;
+            for (const auto& c : cues) {
+                if (!c.opened) continue;
+                for (const auto& payload : c.payloads) {
+                    if (same_file(p, payload)) { covered = true; break; }
+                }
+                if (covered) break;
+            }
+            if (!covered) {
+                /* Unparsable cue: keep the old stem-based assumption. */
+                for (const auto& c : cues) {
+                    if (!c.opened &&
+                        lower_ascii(c.path.stem().string()) ==
+                            lower_ascii(p.stem().string())) {
                         covered = true;
                         break;
                     }
                 }
-                if (covered) continue;
             }
-            filtered.push_back(p);
+            if (!covered) filtered.push_back(p);
         }
         found.swap(filtered);
     }
@@ -3589,6 +3631,70 @@ static std::filesystem::path find_disc_in_folders(const char* argv0,
         }
     }
     return {};
+}
+
+/* Two entries name the same image when their canonical paths agree. Used to
+ * keep a roster built from several sources free of duplicates. */
+static bool disc_path_same(const std::filesystem::path& a,
+                           const std::filesystem::path& b) {
+    std::error_code ea, eb;
+    const std::filesystem::path ca = std::filesystem::weakly_canonical(a, ea);
+    const std::filesystem::path cb = std::filesystem::weakly_canonical(b, eb);
+    return (ea ? a.lexically_normal() : ca) ==
+           (eb ? b.lexically_normal() : cb);
+}
+
+/* Build the roster the launcher dropdown and the in-game CHANGE DISC row use.
+ * Sources, in priority order:
+ *   1. [game] discs -- an explicit author roster, used verbatim;
+ *   2. the folder holding the disc the player launched -- a picker/--disc path
+ *      can point anywhere, so this is what makes a portable install work with
+ *      the images on any drive and no disc/ folder at all;
+ *   3. disc/ next to the exe (or up to three parents) for the drop-in layout.
+ * A folder that holds two or more images is taken whole; otherwise the entries
+ * are merged so a lone image beside the boot disc can still sit next to the
+ * disc/ set. scan_disc_folder() has already collapsed cue payloads, and the
+ * merge de-duplicates by canonical path. */
+static std::vector<std::filesystem::path> build_disc_roster(
+        const std::vector<std::filesystem::path>& explicit_discs,
+        const std::filesystem::path& selected_disc,
+        const char* argv0) {
+    namespace fs = std::filesystem;
+    if (!explicit_discs.empty()) return explicit_discs;
+
+    std::vector<fs::path> roster;
+    auto append = [&](const std::vector<fs::path>& list) {
+        for (const auto& p : list) {
+            if (p.empty()) continue;
+            bool dup = false;
+            for (const auto& q : roster) {
+                if (disc_path_same(p, q)) { dup = true; break; }
+            }
+            if (!dup) roster.push_back(p);
+        }
+    };
+
+    /* The chosen disc's own folder first: images a player keeps together stay
+     * together even when a disc/ folder also exists elsewhere. */
+    if (!selected_disc.empty()) {
+        std::error_code ec;
+        const fs::path dir = selected_disc.parent_path();
+        if (!dir.empty() && fs::is_directory(dir, ec)) {
+            std::vector<fs::path> beside = scan_disc_folder(dir);
+            if (beside.size() >= 2) {
+                append(beside);
+                return roster;
+            }
+            append(beside);
+        }
+    }
+    for (const auto& dir : disc_folder_candidates(argv0)) {
+        std::vector<fs::path> list = scan_disc_folder(dir);
+        if (list.empty()) continue;
+        append(list);
+        if (roster.size() >= 2) break;
+    }
+    return roster;
 }
 
 static std::filesystem::path resolve_disc_for_runtime(const std::filesystem::path& config_disc,
@@ -9048,7 +9154,17 @@ static int   shortcut_keys_player = 0;    /* remap target player (0-based) */
 extern "C" int  cdrom_disc_roster_count(void);
 extern "C" int  cdrom_disc_selected(void);
 extern "C" int  cdrom_disc_select(int index_1based);
+extern "C" void cdrom_disc_roster_set(const char *const *paths, int count,
+                                      int selected_1based);
+extern "C" const char *cdrom_disc_last_error(void);
 extern "C" int  psx_debug_display_aspect(int num, int den, int adaptive);
+
+/* Live disc roster and launch argv[0], shared with the shortcut menu so a
+ * disc picked mid-session lands in the same list the launcher and boot use.
+ * main() binds g_game_discs to its local roster name. */
+static std::vector<std::filesystem::path> g_game_discs;
+static std::string g_disc_launch_argv0;
+static void load_disc_image(void);
 
 /* Live state used by the VIDEO page. */
 extern "C" void psx_video_get_scanlines_strength(float *s);
@@ -9177,10 +9293,18 @@ static void shortcut_build_rows(int page)
                     std::snprintf(discval, sizeof(discval), "DISC %d/%d", cur, dc);
                 else
                     std::snprintf(discval, sizeof(discval), "NO DISC");
+            } else if (dc == 1) {
+                std::snprintf(discval, sizeof(discval), "DISC 1/1");
             } else {
-                std::snprintf(discval, sizeof(discval), "SINGLE DISC");
+                /* No roster: the row opens the picker instead of going dim. */
+                std::snprintf(discval, sizeof(discval), "CHOOSE IMAGE");
             }
-            rows[n++] = { "CHANGE DISC", discval, PSM_ACT_DISC, dc > 1 };
+            /* Never disabled: with one known image CHANGE DISC falls through
+             * to the file picker, so a player whose discs live outside disc/
+             * is not locked out of the feature. */
+            rows[n++] = { "CHANGE DISC", discval, PSM_ACT_DISC, 1 };
+            if (dc > 1)
+                rows[n++] = { "LOAD DISC IMAGE...", NULL, PSM_ACT_DISC_LOAD, 1 };
         }
         rows[n++] = { "PERFORMANCE...",      NULL, PSM_ACT_PAGE_PERF, 1 };
         rows[n++] = { "QUIT TO DESKTOP", NULL, PSM_ACT_QUIT, 1 };
@@ -9599,10 +9723,18 @@ static void shortcut_menu_activate(void)
                                                          : "cannot change disc");
                 host_osd_push(msg, 2200);
             }
-            shortcut_build_rows(PSM_PAGE_GAME);
+        } else {
+            /* Only one (or no) image is known, so there is nothing to cycle
+             * to: let the player point at any image on disk. */
+            load_disc_image();
         }
+        shortcut_build_rows(PSM_PAGE_GAME);
         break;
     }
+    case PSM_ACT_DISC_LOAD:
+        load_disc_image();
+        shortcut_build_rows(PSM_PAGE_GAME);
+        break;
     case PSM_ACT_QUIT:
         shortcut_menu_close();
         psx_crash_trace_set_exit_origin("menu_quit");
@@ -11718,6 +11850,67 @@ static void persist_boot_disc(int index_1based) {
         (void)PSXRecompV4::save_user_settings(g_overlay_settings_path, us);
     } catch (...) {
     }
+}
+
+/* Pick a disc image from anywhere on disk, mount it, and add it to the live
+ * roster so CHANGE DISC can cycle back to it. This keeps the game independent
+ * of a fixed disc/ folder: a player who keeps images on another drive (or in
+ * the folder they launched from) can still load them mid-session. */
+static void load_disc_image(void) {
+    if (frontend_unattended()) {
+        host_osd_push("File picker unavailable in headless mode", 2200);
+        return;
+    }
+    std::filesystem::path picked;
+    if (!pick_runtime_file(
+            "Select a PlayStation disc image",
+            "PS1 Disc Images (*.cue;*.bin;*.img;*.iso;*.car;*.chd)\0"
+            "*.cue;*.bin;*.img;*.iso;*.car;*.chd\0"
+            "All Files (*.*)\0*.*\0",
+            picked, "--disc")) {
+        return;
+    }
+    picked = normalize_disc_path_for_launch(picked);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(picked, ec)) {
+        host_osd_push("Disc image not found", 2200);
+        return;
+    }
+    int index = 0;
+    for (size_t i = 0; i < g_game_discs.size(); ++i) {
+        if (disc_path_same(g_game_discs[i], picked)) {
+            index = (int)i + 1;
+            break;
+        }
+    }
+    if (!index) {
+        g_game_discs.push_back(picked);
+        index = (int)g_game_discs.size();
+    }
+    /* Re-register the roster with the picked image present, then swap to it.
+     * cdrom_disc_select() opens the new image before touching the mounted
+     * one, so a bad pick leaves the current disc playable. */
+    std::vector<std::string> storage;
+    std::vector<const char*> roster;
+    storage.reserve(g_game_discs.size());
+    roster.reserve(g_game_discs.size());
+    for (const auto& d : g_game_discs)
+        storage.push_back(normalize_disc_path_for_launch(d).string());
+    for (const auto& s : storage) roster.push_back(s.c_str());
+    cdrom_disc_roster_set(roster.data(), (int)roster.size(), index);
+    if (!cdrom_disc_select(index)) {
+        char msg[320];
+        std::snprintf(msg, sizeof(msg), "Cannot load disc: %s",
+                      cdrom_disc_last_error()[0] ? cdrom_disc_last_error()
+                                                 : "unknown error");
+        host_osd_push(msg, 2400);
+        return;
+    }
+    persist_boot_disc(index);
+    if (!g_disc_launch_argv0.empty())
+        write_cached_path(g_disc_launch_argv0.c_str(), "disc.cfg", picked);
+    savestate_set_disc_scope(g_game_discs.size() > 1 ? index : 0);
+    host_osd_push("Disc loaded", 1500);
 }
 
 
@@ -19120,12 +19313,14 @@ int main(int argc, char** argv) {
     std::string resolved_language = "en";
     std::vector<PSXRecompV4::RuntimeConfig::LanguageOption> lang_menu_options;
     std::filesystem::path resolved_disc;
-    /* game.toml [game] discs, in disc order -- the images this build was made
-     * from. Single-disc titles leave one entry (or none). This is the roster
-     * the launcher's Disc Selection dropdown offers and the list [disc]
-     * selected indexes into; it is NOT a scan of the player's folder, so a
-     * player who moved an image still browses for it. */
-    std::vector<std::filesystem::path> game_discs;
+    /* Disc roster: [game] discs when the build declares them, otherwise the
+     * images found beside the disc the player launched plus disc/ (see
+     * build_disc_roster). Backed by a file-scope list so the in-game shortcut
+     * menu can add an image the player picks mid-session. */
+    std::vector<std::filesystem::path>& game_discs = g_game_discs;
+    game_discs.clear();
+    bool disc_roster_explicit = false;   /* [game] discs came from game.toml */
+    g_disc_launch_argv0 = argv[0] ? argv[0] : "";
     /* 1-based selected disc, from settings.toml [disc] selected. Kept at main
      * scope because it round-trips through both launcher entry points. */
     int selected_disc_index = 1;
@@ -19207,19 +19402,32 @@ int main(int argc, char** argv) {
             PSXRecompV4::mod_runtime_set_netplay_content_negotiation(
                 g_netplay_content_negotiation != 0);
             game_discs = gc.discs;
-            /* No roster in game.toml (normal for a release package): take the
-             * images the player dropped into disc/ so boot and CHANGE DISC
-             * both see them, in filename order (Disc 1 first). */
+            disc_roster_explicit = !game_discs.empty();
+            /* No roster in game.toml (normal for a release package): build one
+             * from the disc the player launched plus disc/, so boot and CHANGE
+             * DISC both see the set. Done before the launcher so the Disc
+             * Selection dropdown is populated even when the images live on an
+             * arbitrary drive instead of disc/. */
             if (game_discs.empty()) {
-                for (const auto& dir : disc_folder_candidates(argv[0])) {
-                    std::vector<std::filesystem::path> list = scan_disc_folder(dir);
-                    if (!list.empty()) {
-                        game_discs = std::move(list);
-                        std::fprintf(stdout,
-                            "psxrecomp: disc folder roster: %d image(s) in %s\n",
-                            (int)game_discs.size(), dir.string().c_str());
-                        break;
+                std::filesystem::path launch_disc = resolved_disc;
+                if (launch_disc.empty()) {
+                    if (disc_override_path && disc_override_path[0]) {
+                        launch_disc =
+                            normalize_disc_path_for_launch(disc_override_path);
+                    } else {
+                        std::filesystem::path cached =
+                            read_cached_path(argv[0], "disc.cfg");
+                        if (!cached.empty())
+                            launch_disc = resolve_persisted_disc_path(
+                                cached, exe_dir_from_argv(argv[0]));
                     }
+                }
+                game_discs = build_disc_roster({}, launch_disc, argv[0]);
+                if (!game_discs.empty()) {
+                    std::fprintf(stdout,
+                        "psxrecomp: disc roster: %d image(s) from %s\n",
+                        (int)game_discs.size(),
+                        game_discs.front().parent_path().string().c_str());
                 }
             }
             /* Per-disc serial gate, shared by the launch-time disc check and
@@ -21490,6 +21698,30 @@ int main(int argc, char** argv) {
             std::fprintf(stdout,
                 "psxrecomp: boot disc selected=%d (%s)\n",
                 selected_disc_index, resolved_disc.string().c_str());
+        }
+        /* First launch through the picker (or a boot image that lives outside
+         * disc/): the early roster may still be empty or point at an older
+         * folder. Rebuild it now that the mounted path is real, so the sibling
+         * images are selectable from CHANGE DISC without ever touching disc/. */
+        if (!disc_roster_explicit && !resolved_disc.empty()) {
+            bool boot_in_roster = false;
+            for (const auto& d : game_discs) {
+                if (disc_path_same(d, resolved_disc)) {
+                    boot_in_roster = true;
+                    break;
+                }
+            }
+            if (game_discs.size() < 2 || !boot_in_roster) {
+                std::vector<std::filesystem::path> rebuilt =
+                    build_disc_roster({}, resolved_disc, argv[0]);
+                if (!rebuilt.empty()) {
+                    game_discs = std::move(rebuilt);
+                    std::fprintf(stdout,
+                        "psxrecomp: disc roster: %d image(s) from %s\n",
+                        (int)game_discs.size(),
+                        game_discs.front().parent_path().string().c_str());
+                }
+            }
         }
         if (game_config_path && resolved_disc.empty()) {
             std::fprintf(stderr, "psxrecomp: no disc image selected; exiting.\n");

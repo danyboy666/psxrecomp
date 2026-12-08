@@ -41,6 +41,7 @@ enum {
     PSM_ACT_MEMCARDS,
     PSM_ACT_EXT_LOAD,
     PSM_ACT_DISC,
+    PSM_ACT_DISC_LOAD,   /* pick a disc image from anywhere on disk */
     PSM_ACT_PAGE_PERF,
     PSM_ACT_QUIT,
     /* performance page */

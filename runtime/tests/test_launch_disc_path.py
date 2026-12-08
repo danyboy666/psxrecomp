@@ -14,7 +14,8 @@ def main():
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     text = (root / 'src/main.cpp').read_text(encoding='utf-8')
-    start = text.index('static std::filesystem::path normalize_disc_path_for_launch(')
+    # Match the definition, not the forward declaration above resolve_roster_disc.
+    start = text.index('static std::filesystem::path normalize_disc_path_for_launch(const std::filesystem::path& path) {')
     end = text.index('\n}\n', start) + 2
     adapter = text[start:end]
     with tempfile.TemporaryDirectory(prefix='launch disc path ') as tmp:
