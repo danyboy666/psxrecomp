@@ -9303,8 +9303,13 @@ static void shortcut_build_rows(int page)
              * to the file picker, so a player whose discs live outside disc/
              * is not locked out of the feature. */
             rows[n++] = { "CHANGE DISC", discval, PSM_ACT_DISC, 1 };
+#ifdef _WIN32
+            /* Only the Win32 build has a native picker; elsewhere the row
+             * would be a dead end. Linux/macOS players keep the images in one
+             * folder or launch with --disc. */
             if (dc > 1)
                 rows[n++] = { "LOAD DISC IMAGE...", NULL, PSM_ACT_DISC_LOAD, 1 };
+#endif
         }
         rows[n++] = { "PERFORMANCE...",      NULL, PSM_ACT_PAGE_PERF, 1 };
         rows[n++] = { "QUIT TO DESKTOP", NULL, PSM_ACT_QUIT, 1 };
@@ -11868,6 +11873,9 @@ static void load_disc_image(void) {
             "*.cue;*.bin;*.img;*.iso;*.car;*.chd\0"
             "All Files (*.*)\0*.*\0",
             picked, "--disc")) {
+#ifndef _WIN32
+        host_osd_push("No file picker here: keep both discs in one folder or launch with --disc", 3000);
+#endif
         return;
     }
     picked = normalize_disc_path_for_launch(picked);
