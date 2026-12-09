@@ -1793,6 +1793,11 @@ extern "C" void debug_get_fmv_config(int *auto_skip, uint32_t *total_table,
 static int           g_video_depth24_trailing_margin = 8;
 static int           g_video_aspect_num = 4;
 static int           g_video_aspect_den = 3;
+/* Display-ratio behaviour chosen in the VIDEO menu:
+ *   0 = 4:3 ORIGINAL          (faithful, no wide render)
+ *   1 = 16:9 STRETCH          (legacy presentation-only stretch)
+ *   2 = 16:9 WIDESCREEN (3D)  (native-wide: wider FOV; FMV/menus stay 4:3) */
+static int           g_video_wide_mode = 0;
 /* [video] fov_scale — VR perspective multiplier on the GTE projection distance
  * H (1.0 = faithful). env PSX_GTE_FOV_SCALE overrides it. */
 static double        g_fov_scale = 1.0;
@@ -2346,7 +2351,11 @@ static void refresh_widescreen_projection() {
         gte_set_fov_scale(1, 1);
     if (!g_ws_engaged) return;
 
-    const bool wide = g_video_aspect_num * 3 != g_video_aspect_den * 4;
+    /* Only the explicit 16:9 WIDESCREEN (3D) ratio may engage the wide
+     * renderer. 4:3 and the legacy presentation-only stretch must not pick
+     * native-wide or squash (stretch is done at present time alone). */
+    const bool wide = g_video_wide_mode == 2 &&
+                      g_video_aspect_num * 3 != g_video_aspect_den * 4;
     const bool local_native_wide =
         g_netplay_local_viewport == 1 && !g_netplay_local_viewport_projection &&
         psx_netplay_active() && gpu_last_frame_vertical_split_screen();
@@ -5846,6 +5855,7 @@ static void video_preset_optimal(void) {
     g_video_dynres = 1;                     /* hold 60 fps under load        */
     g_video_dynres_min = 720;
     g_video_aspect_num = 4; g_video_aspect_den = 3;
+    g_video_wide_mode = 0;
     g_video_texfilter = 1;                  /* bilinear                      */
     g_video_fmv_filter = 3;                 /* bicubic                       */
     g_video_post_aa = 1;                    /* FXAA                          */
@@ -5866,6 +5876,7 @@ static void video_preset_faithful(void) {
     g_video_internal_res = PSX_IR_NATIVE;
     g_video_dynres = 0;
     g_video_aspect_num = 4; g_video_aspect_den = 3;
+    g_video_wide_mode = 0;
     g_video_texfilter = 0;                  /* nearest                       */
     g_video_fmv_filter = 0;
     g_video_post_aa = 0;
@@ -5893,6 +5904,7 @@ static void save_video_ini(void) {
         << "dynres_min = " << g_video_dynres_min << "\n"
         << "aspect_num = " << g_video_aspect_num << "\n"
         << "aspect_den = " << g_video_aspect_den << "\n"
+        << "wide_mode = " << g_video_wide_mode << "\n"
         << "texfilter = " << g_video_texfilter << "\n"
         << "fmv_filter = " << g_video_fmv_filter << "\n"
         << "post_aa = " << g_video_post_aa << "\n"
@@ -5925,7 +5937,7 @@ static void load_video_config(const char* argv0) {
     std::string line;
     std::string preset = "OPTIMAL";
     int fullscreen = 1, ir = PSX_IR_DISPLAY, dynres = 1, dynmin = 720;
-    int anum = 4, aden = 3, texf = 1, fmvf = 3, aa = 1, chroma = 1, scan = 0;
+    int anum = 4, aden = 3, wide_mode = -1, texf = 1, fmvf = 3, aa = 1, chroma = 1, scan = 0;
     int dith = 1, bloom_x10 = 0, lod = 1, aniso = 4, accurate = 1;
     int pgxp_tex = 0, pgxp_depth = 0, pgxp_color = 0, fmvmode = 1;
     while (std::getline(in, line)) {
@@ -5947,6 +5959,7 @@ static void load_video_config(const char* argv0) {
         else if (key == "dynres_min") dynmin = iv;
         else if (key == "aspect_num") anum = iv;
         else if (key == "aspect_den") aden = iv;
+        else if (key == "wide_mode") wide_mode = iv;
         else if (key == "texfilter") texf = iv;
         else if (key == "fmv_filter") fmvf = iv;
         else if (key == "post_aa") aa = iv;
@@ -5969,6 +5982,17 @@ static void load_video_config(const char* argv0) {
     g_video_dynres_min = dynmin;
     g_video_aspect_num = anum > 0 ? anum : 4;
     g_video_aspect_den = aden > 0 ? aden : 3;
+    /* Migration: older video.ini files predate wide_mode. A 16:9 aspect was
+     * the presentation-only stretch, so map it to 1; 4:3 maps to 0. Once the
+     * key exists it is authoritative and keeps the aspect coherent. */
+    if (wide_mode < 0)
+        wide_mode = (g_video_aspect_num * 3 != g_video_aspect_den * 4) ? 1 : 0;
+    g_video_wide_mode = (wide_mode >= 0 && wide_mode <= 2) ? wide_mode : 0;
+    if (g_video_wide_mode == 0) {
+        g_video_aspect_num = 4; g_video_aspect_den = 3;
+    } else if (g_video_aspect_num * 3 == g_video_aspect_den * 4) {
+        g_video_aspect_num = 16; g_video_aspect_den = 9;
+    }
     g_video_desired_anum = g_video_aspect_num;
     g_video_desired_aden = g_video_aspect_den;
     g_video_texfilter = texf;
@@ -5985,23 +6009,28 @@ static void load_video_config(const char* argv0) {
     g_video_pgxp_depth_buffer = pgxp_depth;
     g_video_pgxp_color_correction = pgxp_color;
     g_video_fmv_mode = fmvmode;
-    std::fprintf(stdout, "psxrecomp: video.ini %s (fullscreen %d, res %d, %d:%d)\n",
+    std::fprintf(stdout, "psxrecomp: video.ini %s (fullscreen %d, res %d, %d:%d, %s)\n",
                  video_mode_name(g_video_mode), g_fullscreen, g_video_internal_res,
-                 g_video_aspect_num, g_video_aspect_den);
+                 g_video_aspect_num, g_video_aspect_den,
+                 g_video_wide_mode == 0 ? "4:3 original"
+                 : g_video_wide_mode == 2 ? "16:9 widescreen 3D"
+                 : "16:9 stretch");
 }
 
-/* Past the startup 4:3 clamp: restore the player's chosen display aspect so a
- * 16:9 request is actually presented (stretched; DW7 has no widescreen
- * rendering sites, so this is presentation-only). */
+/* Past the startup 4:3 clamp: restore the player's chosen display aspect.
+ * wide_mode 1 is a presentation-only stretch; wide_mode 2 additionally lets
+ * the widescreen layer render a genuinely wider 3D FOV (see
+ * refresh_widescreen_projection). */
 static void video_reapply_aspect(void) {
     if (g_video_desired_anum == 4 && g_video_desired_aden == 3) return;
     g_video_aspect_num = g_video_desired_anum;
     g_video_aspect_den = g_video_desired_aden;
     gl_renderer_set_display_aspect(g_video_aspect_num, g_video_aspect_den);
     vk_renderer_set_display_aspect(g_video_aspect_num, g_video_aspect_den);
-    std::fprintf(stdout, "psxrecomp: display aspect %d:%d (presentation stretch; "
-                 "no widescreen rendering for this title)\n",
-                 g_video_aspect_num, g_video_aspect_den);
+    std::fprintf(stdout, "psxrecomp: display aspect %d:%d (%s)\n",
+                 g_video_aspect_num, g_video_aspect_den,
+                 g_video_wide_mode == 2 ? "native-wide 3D; FMV/menus 4:3"
+                                        : "presentation stretch");
 }
 
 static PsxJogconFfbBackend player_ffb_backend(PlayerInput& p) {
@@ -9393,7 +9422,11 @@ static void shortcut_build_rows(int page)
             rows[n++] = { "ENHANCED FMV", fv, PSM_ACT_V_FMV,
                           fmv_external_available() ? 1 : 0 };
         }
-        rows[n++] = { "DISPLAY RATIO  (restart)", (v.aspect_w == 4 && v.aspect_h == 3) ? "4:3 ORIGINAL" : "16:9 WIDESCREEN", PSM_ACT_V_ASPECT, 1 };
+        rows[n++] = { "DISPLAY RATIO  (restart)",
+                      g_video_wide_mode == 0 ? "4:3 ORIGINAL"
+                      : g_video_wide_mode == 2 ? "16:9 WIDESCREEN (3D)"
+                      : "16:9 STRETCH",
+                      PSM_ACT_V_ASPECT, 1 };
         rows[n++] = { "UPSCALING  (restart)", vB, PSM_ACT_V_INTERNAL, 1 };
         rows[n++] = { "DYNAMIC RESOLUTION", onoff(v.dynres), PSM_ACT_V_DYNRES, 1 };
         rows[n++] = { "FULLSCREEN",
@@ -9778,17 +9811,23 @@ static void shortcut_menu_activate(void)
         break;
     }
     case PSM_ACT_V_ASPECT:
-        if (g_video_aspect_num == 4 && g_video_aspect_den == 3) {
-            g_video_aspect_num = 16; g_video_aspect_den = 9;
-            psx_debug_display_aspect(16, 9, 0);
-        } else {
+        /* Cycle 4:3 ORIGINAL -> 16:9 STRETCH -> 16:9 WIDESCREEN (3D). The
+         * stretch mode is the legacy presentation-only path; the 3D mode
+         * engages the native-wide renderer so fields/world map/battles get a
+         * genuinely wider FOV while FMV/menus stay 4:3. */
+        g_video_wide_mode = (g_video_wide_mode + 1) % 3;
+        if (g_video_wide_mode == 0) {
             g_video_aspect_num = 4; g_video_aspect_den = 3;
-            psx_debug_display_aspect(4, 3, 0);
+        } else {
+            g_video_aspect_num = 16; g_video_aspect_den = 9;
         }
+        psx_debug_display_aspect(g_video_aspect_num, g_video_aspect_den, 0);
         g_video_desired_anum = g_video_aspect_num;
         g_video_desired_aden = g_video_aspect_den;
         g_video_mode = 0; save_video_ini();
-        host_osd_push("Display ratio set - restart to apply", 1600);
+        host_osd_push(g_video_wide_mode == 0 ? "Display ratio: 4:3 original - restart to apply"
+                      : g_video_wide_mode == 2 ? "Display ratio: 16:9 widescreen 3D - restart to apply"
+                      : "Display ratio: 16:9 stretch - restart to apply", 2000);
         shortcut_build_rows(PSM_PAGE_VIDEO);
         break;
     case PSM_ACT_V_INTERNAL: {
@@ -11227,8 +11266,10 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
         const bool nw_pin = g_ws_engaged &&
             (netplay_local_viewport_native_wide() ? g_ws_projection_mode == 2
                                                   : g_ws_native_wide != 0);
-        const bool wide_aspect_cfg =
-            g_video_aspect_num * 3 != g_video_aspect_den * 4;
+        /* Only the legacy 16:9 STRETCH ratio stretches a canonical 4:3 frame
+         * into the wide window. 16:9 WIDESCREEN (3D) presents the wide
+         * compositor 1:1 and pins FMV/menu frames to 4:3 instead. */
+        const bool stretch_present = g_video_wide_mode == 1;
 
         /* Ring the classification now that it's final (only the software/CPU
          * wide path below can still fall back — it amends this entry). A
@@ -11292,7 +11333,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
                             gl_renderer_note_present_depth24(0);
                             gl_renderer_present_cached(
                                 (const uint32_t*)bgra, ew, eh, 0,
-                                !wide_aspect_cfg ? 1 : 0, tok);
+                                !stretch_present ? 1 : 0, tok);
                             g_fmv_ext_pres++;
                         }
                         gl_renderer_note_external_present();
@@ -11322,7 +11363,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
                 if (fmv_external_active()) g_fmv_nat15_pres++;
                 gl_renderer_present_vram((int)di.display_x, (int)di.display_y,
                                          (int)present_w, (int)h, g_video_aa ? 1 : 0,
-                                         (!wide_aspect_cfg && (fmv_frame || nw_pin)) ? 1 : 0);
+                                         (!stretch_present && (fmv_frame || nw_pin)) ? 1 : 0);
                 netplay_note_present();
                 return ep;
             }
@@ -11349,7 +11390,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
             } else {
                 vk_renderer_present_vram((int)di.display_x, (int)di.display_y,
                                          (int)present_w, (int)h, g_video_aa ? 1 : 0,
-                                         (!wide_aspect_cfg && (fmv_frame || nw_pin)) ? 1 : 0);
+                                         (!stretch_present && (fmv_frame || nw_pin)) ? 1 : 0);
             }
             netplay_note_present();
             return ep;
@@ -11405,11 +11446,11 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
         }
         /* depth24 (MotK crawl is 128 lines): pin short bands for letterbox even
          * when fmv_frame is false on a plain 4:3 window (ws layer not engaged). */
-        /* Pinned 4:3 is the *native* presentation. When the player explicitly
-     * configured a wide display ratio, FMV and 24-bit (menu/title) frames
-     * stretch into it too instead of pillarboxing — otherwise switching to
-     * 16:9 appeared to do nothing on the game's own menu screens. */
-    pin_43 = !wide_aspect_cfg &&
+        /* Pinned 4:3 is the *native* presentation. The legacy 16:9 STRETCH
+     * ratio deliberately stretches FMV and 24-bit (menu/title) frames into
+     * the wide window; 16:9 WIDESCREEN (3D) instead pins them 4:3 and only
+     * lets gameplay go through the wide compositor. */
+    pin_43 = !stretch_present &&
              (fmv_frame || di.depth24 || (nw_pin && !wide_present));
         if (!wide_present) {
             /* Never hires-present under netplay CPU-auth (even if settings say
@@ -12079,8 +12120,17 @@ static int debug_toggle_key(int key, char *out, int cap) {
         std::snprintf(msg, sizeof msg, "Dynamic resolution: %s", g_dynres.active ? "on" : "off");
         break;
     case SDLK_3: {
-        const bool wide = g_video_aspect_num * 3 != g_video_aspect_den * 4;
-        if (!wide) psx_ws_set_native_wide(1);
+        const bool wide = g_video_wide_mode == 2;
+        if (wide) {
+            g_video_wide_mode = 0;
+            g_video_aspect_num = 4; g_video_aspect_den = 3;
+            g_video_desired_anum = 4; g_video_desired_aden = 3;
+        } else {
+            psx_ws_set_native_wide(1);
+            g_video_wide_mode = 2;
+            g_video_aspect_num = 16; g_video_aspect_den = 9;
+            g_video_desired_anum = 16; g_video_desired_aden = 9;
+        }
         const int ok = wide ? psx_debug_display_aspect(4, 3, 0) : psx_debug_display_aspect(16, 9, 0);
         std::snprintf(msg, sizeof msg, "Widescreen: %s%s", wide ? "off (4:3)" : "16:9 native-wide (engine only)",
                       ok ? "" : " [refused]");
@@ -22185,8 +22235,8 @@ session_reboot:
         std::fprintf(stdout,
                      "psxrecomp: widescreen %d:%d (%s%s%s; engages at game entry)\n",
                      g_video_aspect_num, g_video_aspect_den,
-                     g_ws_native_wide ? "native-wide, present 1:1"
-                                      : "GTE X-squash + stretched present",
+                     g_video_wide_mode == 2 ? "native-wide 3D, present 1:1"
+                                            : "presentation stretch",
                      g_ws_anchor_addr ? " + sprite tags" : "",
                      g_ws_hud_sprt ? " + HUD squash" : "");
     }
@@ -24079,6 +24129,15 @@ soft_return_lobby:
                 case 2:  g_video_aspect_num = 21; g_video_aspect_den = 9; break;
                 case 1:  g_video_aspect_num = 16; g_video_aspect_den = 9; break;
                 default: g_video_aspect_num = 4;  g_video_aspect_den = 3; break;
+            }
+            /* The launcher ratio is a display preference. Keep an explicit
+             * WIDESCREEN (3D) choice; otherwise 16:9 means the legacy
+             * presentation-only stretch. */
+            if (g_video_wide_mode != 2)
+                g_video_wide_mode = (ls.aspect_index == 0) ? 0 : 1;
+            else if (ls.aspect_index == 0) {
+                g_video_wide_mode = 0;
+                g_video_aspect_num = 4; g_video_aspect_den = 3;
             }
             g_video_win_w = ls.window_width > 0 ? ls.window_width : g_video_win_w;
             /* Preference for persistence; session settle may override boot path. */
