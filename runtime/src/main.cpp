@@ -19703,6 +19703,11 @@ int main(int argc, char** argv) {
             /* Keep titles with known native-wide regressions on the original
              * projection-squash + stretched-present widescreen path. */
             g_ws_native_wide = gc.ws_native_wide ? 1 : 0;
+            std::fprintf(stdout,
+                         "psxrecomp: [widescreen] native_wide=%d gte_game_mode=%d "
+                         "clear_reveal=%d\n",
+                         g_ws_native_wide, gc.ws_gte_game_mode ? 1 : 0,
+                         gc.ws_clear_reveal ? 1 : 0);
             /* [widescreen] nw_hud_corners — push HUD to the true wide corners. */
             gpu_ws_set_nw_hud_corners(gc.ws_nw_hud_corners ? 1 : 0);
             /* Targeted left-HUD packet range — avoids shifting 2D scenery. */
