@@ -1244,6 +1244,43 @@ std::string CodeGenerator::translate_instruction_core(uint32_t addr, uint32_t in
         }
         // overlay variant: addr is different code here — fall through to vanilla.
     }
+    // Native-wide tile-window rect widen ([widescreen.worldmap]).
+    if (config_.ws_worldmap_left_sites.count(addr)) {
+        if (opcode == 0x08 || opcode == 0x09) {  // addi / addiu
+            uint32_t rs = get_rs(instr), rt = get_rt(instr);
+            int16_t imm = get_imm16(instr);
+            std::string orig = (rs == 0)
+                ? fmt::format("(int32_t){}", (int)imm)
+                : fmt::format("(int32_t)({} + ({}))", reg_name(rs), (int)imm);
+            std::string code = fmt::format(
+                "{} = (uint32_t)psx_ws_worldmap_rect_left({});"
+                "  /* ws worldmap rect left */", reg_name(rt), orig);
+            PSXRecomp::append_pgxp_hooks(instr, code);
+            return config_.indent + code + comment;
+        } else if (!config_.overlay_mode) {
+            fmt::print(stderr, "ERROR: [widescreen.worldmap] left site 0x{:08X} is "
+                       "not addi/addiu (opcode 0x{:02X})\n", addr, opcode);
+            std::exit(1);
+        }
+    }
+    if (config_.ws_worldmap_width_sites.count(addr)) {
+        if (opcode == 0x08 || opcode == 0x09) {  // addi / addiu
+            uint32_t rs = get_rs(instr), rt = get_rt(instr);
+            int16_t imm = get_imm16(instr);
+            std::string orig = (rs == 0)
+                ? fmt::format("(int32_t){}", (int)imm)
+                : fmt::format("(int32_t)({} + ({}))", reg_name(rs), (int)imm);
+            std::string code = fmt::format(
+                "{} = (uint32_t)psx_ws_worldmap_rect_width({});"
+                "  /* ws worldmap rect width */", reg_name(rt), orig);
+            PSXRecomp::append_pgxp_hooks(instr, code);
+            return config_.indent + code + comment;
+        } else if (!config_.overlay_mode) {
+            fmt::print(stderr, "ERROR: [widescreen.worldmap] width site 0x{:08X} is "
+                       "not addi/addiu (opcode 0x{:02X})\n", addr, opcode);
+            std::exit(1);
+        }
+    }
     if (config_.ws_cull_vxrange_sites.count(addr)) {
         if (opcode == 0x0B) {  // sltiu
             uint32_t rs = get_rs(instr), rt = get_rt(instr);
@@ -3611,6 +3648,11 @@ void CodeGenerator::emit_runtime_externs(std::ostream& ss) const {
     ss << "extern void psx_ws_sprite_tag(CPUState* cpu);  /* widescreen prim tag (gpu.c) */\n";
     ss << "extern void psx_ws_mmx6_bg_stage_init(void);    /* ws 2D stage reveal invalidation (gpu.c) */\n";
     ss << "extern int  psx_ws_x_margin(void);  /* widescreen cull-margin term (gpu.c) */\n";
+    if (!config_.ws_worldmap_left_sites.empty() ||
+        !config_.ws_worldmap_width_sites.empty()) {
+        ss << "extern int32_t psx_ws_worldmap_rect_left(int32_t vanilla);  /* ws tile-window rect left (gpu.c) */\n";
+        ss << "extern int32_t psx_ws_worldmap_rect_width(int32_t vanilla); /* ws tile-window rect width (gpu.c) */\n";
+    }
     ss << "extern int32_t psx_ws_player_x_bound(int32_t vanilla);  /* typed gameplay X bound */\n";
     if (!config_.netplay_local_viewport_width_sites.empty())
         ss << "extern int32_t psx_ws_local_viewport_width(int32_t vanilla);  /* netplay unsplit frustum width */\n";

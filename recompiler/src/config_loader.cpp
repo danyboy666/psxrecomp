@@ -112,6 +112,10 @@ uint32_t overlay_codegen_config_hash(const GameConfig& c) {
     }
     if (!c.netplay_local_viewport_width_sites.empty())
         h.words("local_viewport_width", c.netplay_local_viewport_width_sites);
+    if (!c.ws_worldmap_left_sites.empty())
+        h.words("worldmap_rect_left", c.ws_worldmap_left_sites);
+    if (!c.ws_worldmap_width_sites.empty())
+        h.words("worldmap_rect_width", c.ws_worldmap_width_sites);
 
     h.tag("flags");
     h.u32(c.ws_auto_screen_x_cull ? 1u : 0u);
@@ -1972,6 +1976,8 @@ GameConfig load_game_config(const fs::path& config_path_in) {
     bool ws_auto_ui_proportional = false;
     bool ws_full_2d = false;
     bool ws_gte_game_mode = false;
+    std::vector<uint32_t> ws_exterior_renderers;
+    std::vector<uint32_t> ws_textured_edge_renderers;
     bool ws_precise_nclip = false;
     uint32_t ws_gameplay_state_addr = 0;
     std::vector<uint32_t> ws_gameplay_state_values;
@@ -1986,6 +1992,7 @@ GameConfig load_game_config(const fs::path& config_path_in) {
     bool ws_nw_textured_edges = false;
     int ws_nw_textured_edge_scale = 0;
     bool ws_nw_full_mirror = false;
+    bool ws_nw_projection_correction = false;
     std::vector<WidescreenSignedBoundSite> ws_signed_x_bound_sites;
     bool ws_offered = true;
     bool vulkan_offered = false;
@@ -2146,6 +2153,14 @@ GameConfig load_game_config(const fs::path& config_path_in) {
             ws_full_2d = toml::find<bool>(ws, "full_2d");
         if (ws.contains("gte_game_mode"))
             ws_gte_game_mode = toml::find<bool>(ws, "gte_game_mode");
+        if (ws.contains("exterior_renderers"))
+            for (const auto& a : toml::find<std::vector<std::string>>(ws, "exterior_renderers"))
+                ws_exterior_renderers.push_back(
+                    parse_hex(a, "widescreen.exterior_renderers"));
+        if (ws.contains("textured_edge_renderers"))
+            for (const auto& a : toml::find<std::vector<std::string>>(ws, "textured_edge_renderers"))
+                ws_textured_edge_renderers.push_back(
+                    parse_hex(a, "widescreen.textured_edge_renderers"));
         if (ws.contains("precise_nclip"))
             ws_precise_nclip = toml::find<bool>(ws, "precise_nclip");
         const bool has_gameplay_state_addr = ws.contains("gameplay_state_addr");
@@ -2210,6 +2225,8 @@ GameConfig load_game_config(const fs::path& config_path_in) {
                     "{}: [widescreen] nw_textured_edge_scale must be 0 or in [100, 400]",
                     config_path.string()));
         }
+        if (ws.contains("nw_projection_correction"))
+            ws_nw_projection_correction = toml::find<bool>(ws, "nw_projection_correction");
         if (ws.contains("nw_full_mirror"))
             ws_nw_full_mirror = toml::find<bool>(ws, "nw_full_mirror");
         if (ws.contains("signed_x_bound")) {
@@ -2709,6 +2726,22 @@ GameConfig load_game_config(const fs::path& config_path_in) {
         }
     }
 
+    // Optional [widescreen.worldmap] block -- native-wide tile-window rect widen.
+    std::vector<uint32_t> ws_worldmap_left_sites, ws_worldmap_width_sites;
+    if (cfg.contains("widescreen")) {
+        const toml::value& ws = toml::find(cfg, "widescreen");
+        if (ws.contains("worldmap")) {
+            const toml::value& wm = toml::find(ws, "worldmap");
+            auto load_wm_site = [&](const char* key, std::vector<uint32_t>& out) {
+                if (!wm.contains(key)) return;
+                out.push_back(parse_hex(toml::find<std::string>(wm, key),
+                                     fmt::format("widescreen.worldmap.{}", key)));
+            };
+            load_wm_site("left_site", ws_worldmap_left_sites);
+            load_wm_site("width_site", ws_worldmap_width_sites);
+        }
+    }
+
     // Optional [widescreen.backdrop] block — parallax 2D backdrop screenX squash
     // (x_sites) + far-backdrop GTE un-squash (unsquash_funcs).
     std::vector<uint32_t> ws_backdrop_x_sites;
@@ -2832,6 +2865,8 @@ GameConfig load_game_config(const fs::path& config_path_in) {
         /*ws_auto_backdrop_preload*/ ws_auto_backdrop_preload,
         /*ws_full_2d*/            ws_full_2d,
         /*ws_gte_game_mode*/      ws_gte_game_mode,
+        /*ws_exterior_renderers*/ ws_exterior_renderers,
+        /*ws_textured_edge_renderers*/ ws_textured_edge_renderers,
         /*ws_precise_nclip*/      ws_precise_nclip,
         /*ws_gameplay_state_addr*/ ws_gameplay_state_addr,
         /*ws_gameplay_state_values*/ ws_gameplay_state_values,
@@ -2846,6 +2881,7 @@ GameConfig load_game_config(const fs::path& config_path_in) {
         /*ws_nw_textured_edges*/ ws_nw_textured_edges,
         /*ws_nw_textured_edge_scale*/ ws_nw_textured_edge_scale,
         /*ws_nw_full_mirror*/ ws_nw_full_mirror,
+        /*ws_nw_projection_correction*/ ws_nw_projection_correction,
         /*ws_signed_x_bound_sites*/ ws_signed_x_bound_sites,
         /*ws_offered*/            ws_offered,
         /*vulkan_offered*/        vulkan_offered,
@@ -2872,6 +2908,8 @@ GameConfig load_game_config(const fs::path& config_path_in) {
     loaded.ws_cull_clip_edge_x_load_sites =
         std::move(ws_cull_clip_edge_x_load_sites);
     loaded.ws_cull_clip_edge_width = ws_cull_clip_edge_width;
+    loaded.ws_worldmap_left_sites = std::move(ws_worldmap_left_sites);
+    loaded.ws_worldmap_width_sites = std::move(ws_worldmap_width_sites);
     loaded.ws_cull_masked_reject_sites = std::move(ws_cull_masked_reject_sites);
     loaded.draw_distance_clamp_sites =
         parse_draw_distance_clamps(cfg, config_path);

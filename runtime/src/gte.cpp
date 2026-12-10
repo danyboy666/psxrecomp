@@ -202,7 +202,8 @@ static void depth_cue_from_ir(GTEState* gte, uint32_t instr) {
 // ---------------------------------------------------------------------------
 static int32_t s_ws_xnum = 1, s_ws_xden = 1;
 extern "C" int gpu_ws_present_native_43(void);  /* gpu.c — suppress on 4:3 frames */
-extern "C" void psx_ws_note_gte_project(int nverts);  /* gpu.c — gte_game_mode stamp */
+extern "C" void psx_ws_note_gte_project(int nverts);
+extern "C" void psx_ws_note_gte_ra(uint32_t ra);  /* gpu.c — gte_game_mode stamp */
 static int s_gte_replay_sandbox = 0;
 
 /* Optional visual-only geometry precision cache. The PS1-visible SXY FIFO
@@ -2357,6 +2358,8 @@ static void gte_execute_impl(CPUState* cpu, uint32_t cmd, bool charge_latency) {
      * (no-op unless the game opts in — early-out on the config flag). */
     if (!s_gte_replay_sandbox && (func == 0x01 || func == 0x30))
         psx_ws_note_gte_project(func == 0x30 ? 3 : 1);
+    if (!s_gte_replay_sandbox)
+        psx_ws_note_gte_ra(cpu->gpr[31]);
 #ifndef PSX_NO_DEBUG_TOOLS
     /* INTPL ring: snapshot inputs before the op mutates IR (outputs recorded
      * after the switch). Debug tooling only; production does no probe copies. */

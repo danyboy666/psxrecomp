@@ -226,6 +226,7 @@ static int psxrecomp_game_main(int argc, char** argv) {
     std::set<uint32_t>    load_charge_batch_funcs; // [recompiler] load_charge_batch*
     std::map<uint32_t, std::array<uint32_t, 4>> vsync_query_hle_funcs;
     std::set<uint32_t>    ws_cull_bias, ws_cull_range, ws_cull_a1; // [widescreen.cull]
+    std::set<uint32_t>    ws_worldmap_left, ws_worldmap_width; // [widescreen.worldmap]
     std::set<uint32_t>    ws_cull_bias_lower;
     std::set<uint32_t>    ws_cull_screen_x;    // [widescreen.cull] screen_x_sites
     std::set<uint32_t>    ws_cull_slti;         // [widescreen.cull] slti_sites
@@ -299,6 +300,8 @@ static int psxrecomp_game_main(int argc, char** argv) {
                 cfg.vsync_counter_addr, cfg.vsync_gpustat_ptr_addr,
                 cfg.vsync_timer1_ptr_addr, cfg.vsync_timer1_cache_addr };
         ws_cull_bias.insert(cfg.ws_cull_bias_sites.begin(), cfg.ws_cull_bias_sites.end());
+        ws_worldmap_left.insert(cfg.ws_worldmap_left_sites.begin(), cfg.ws_worldmap_left_sites.end());
+        ws_worldmap_width.insert(cfg.ws_worldmap_width_sites.begin(), cfg.ws_worldmap_width_sites.end());
         ws_cull_bias_lower.insert(cfg.ws_cull_bias_lower_sites.begin(), cfg.ws_cull_bias_lower_sites.end());
         ws_cull_range.insert(cfg.ws_cull_range_sites.begin(), cfg.ws_cull_range_sites.end());
         ws_cull_a1.insert(cfg.ws_cull_a1_sites.begin(), cfg.ws_cull_a1_sites.end());
@@ -408,6 +411,8 @@ static int psxrecomp_game_main(int argc, char** argv) {
                                wscfg.mod_function_entry_funcs.end());
         mod_instruction_sites.insert(wscfg.mod_instruction_sites.begin(), wscfg.mod_instruction_sites.end());
         ws_cull_bias.insert(wscfg.ws_cull_bias_sites.begin(), wscfg.ws_cull_bias_sites.end());
+        ws_worldmap_left.insert(wscfg.ws_worldmap_left_sites.begin(), wscfg.ws_worldmap_left_sites.end());
+        ws_worldmap_width.insert(wscfg.ws_worldmap_width_sites.begin(), wscfg.ws_worldmap_width_sites.end());
         ws_cull_bias_lower.insert(wscfg.ws_cull_bias_lower_sites.begin(), wscfg.ws_cull_bias_lower_sites.end());
         ws_cull_range.insert(wscfg.ws_cull_range_sites.begin(), wscfg.ws_cull_range_sites.end());
         ws_cull_a1.insert(wscfg.ws_cull_a1_sites.begin(), wscfg.ws_cull_a1_sites.end());
@@ -1479,6 +1484,8 @@ static int psxrecomp_game_main(int argc, char** argv) {
     codegen_config.vsync_query_hle_funcs = vsync_query_hle_funcs;
     codegen_config.ws_bg2d_init_func = ws_bg2d_init_func;
     codegen_config.ws_cull_bias_sites  = ws_cull_bias;
+    codegen_config.ws_worldmap_left_sites = ws_worldmap_left;
+    codegen_config.ws_worldmap_width_sites = ws_worldmap_width;
     codegen_config.ws_cull_bias_lower_sites = ws_cull_bias_lower;
     codegen_config.ws_cull_range_sites = ws_cull_range;
     codegen_config.ws_cull_a1_sites    = ws_cull_a1;

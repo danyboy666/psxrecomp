@@ -321,7 +321,7 @@ static int ws_gameplay_state_value_count = 0;
  * low-poly frames in a real-time 3D cutscene never flip to a 4:3 pillarbox (the
  * intro-cutscene flicker). Only a genuine full-2D screen — no GTE projection for
  * this many consecutive frames (save/options/memory-card) — reverts to 4:3. */
-#define WS_GTE_GAME_MODE_HYSTERESIS 45u
+#define WS_GTE_GAME_MODE_HYSTERESIS 600u   /* ~4s: hold wide across battle entry and the post-battle EXP screen */
 void gpu_ws_set_gte_game_mode(int on) { ws_gte_game_mode_cfg = on ? 1 : 0; }
 void gpu_pgxp_rederive_enable(void);
 void gpu_ws_set_precise_nclip(int on) {
@@ -433,8 +433,12 @@ static int ws_game_mode(void) {
     int state_match = ws_gameplay_state_matches();
     if (state_match >= 0) return state_match;
     if (ws_full_2d_mode()) return 1;
+    /* DW7: require WORLD-SCALE GTE (>=48 verts/frame), not a token 3, so
+     * bounded interiors/menus that barely project stay 4:3 instead of
+     * flickering wide<->4:3; towns/battles/overworld clear the bar and stay
+     * wide. gte_game_mode still gates the feature. */
     if (ws_gte_game_mode_cfg &&
-        (uint32_t)s_frame_count - ws_last_gte_stamp <= WS_GTE_GAME_MODE_HYSTERESIS) return 1;
+        (uint32_t)s_frame_count - ws_last_world3d_stamp <= WS_GTE_GAME_MODE_HYSTERESIS) return 1;
     return (uint32_t)s_frame_count - ws_last_tag_stamp <= 2;
 }
 
@@ -514,8 +518,63 @@ void gpu_ws_set_native_scene_predicate(int (*predicate)(void)) {
     s_ws_native_scene_predicate = predicate;
 }
 
+/* [widescreen] exterior_renderers: DW7 streams/culls for 4:3 outdoors, so a
+ * 3D frame whose GTE projections come only from INTERIOR renderers (none of
+ * the configured exterior terrain renderers) is a bounded room: present 4:3
+ * instead of widening into black. Identity when no list is configured. */
+#define WS_EXTERIOR_RENDERERS_MAX 8
+static uint32_t ws_ext_renderers[WS_EXTERIOR_RENDERERS_MAX];
+static int      ws_ext_renderer_count = 0;
+static uint32_t ws_ext_any_gte_frame = (uint32_t)-1000;
+static uint32_t ws_ext_hit_frame = (uint32_t)-1000;
+void gpu_ws_set_exterior_renderers(const uint32_t *addrs, int count) {
+    if (count < 0) count = 0;
+    if (count > WS_EXTERIOR_RENDERERS_MAX) count = WS_EXTERIOR_RENDERERS_MAX;
+    ws_ext_renderer_count = count;
+    for (int i = 0; i < count; i++) ws_ext_renderers[i] = addrs[i] & 0x1FFFFFFFu;
+    ws_ext_any_gte_frame = (uint32_t)-1000;
+    ws_ext_hit_frame = (uint32_t)-1000;
+}
+/* [widescreen] textured_edge_renderers: the textured-edge fill is only valid
+ * for renderers whose geometry continues beyond the 4:3 edge (DW7's world
+ * map); elsewhere it duplicates edge texels. Empty list = every frame. */
+static uint32_t ws_edge_renderers[WS_EXTERIOR_RENDERERS_MAX];
+static int      ws_edge_renderer_count = 0;
+static uint32_t ws_edge_hit_frame = (uint32_t)-1000;
+void gpu_ws_set_textured_edge_renderers(const uint32_t *addrs, int count) {
+    if (count < 0) count = 0;
+    if (count > WS_EXTERIOR_RENDERERS_MAX) count = WS_EXTERIOR_RENDERERS_MAX;
+    ws_edge_renderer_count = count;
+    for (int i = 0; i < count; i++) ws_edge_renderers[i] = addrs[i] & 0x1FFFFFFFu;
+    ws_edge_hit_frame = (uint32_t)-1000;
+}
+static int ws_textured_edges_allowed(void) {
+    if (ws_edge_renderer_count <= 0) return 1;
+    return (uint32_t)s_frame_count - ws_edge_hit_frame <= 2u;
+}
+void psx_ws_note_gte_ra(uint32_t ra) {
+    if (!ws_engaged()) return;
+    uint32_t f = (uint32_t)s_frame_count;
+    for (int i = 0; i < ws_edge_renderer_count; i++)
+        if ((ra & 0x1FFFFFFFu) == ws_edge_renderers[i]) { ws_edge_hit_frame = f; break; }
+    if (ws_ext_renderer_count <= 0) return;
+    ws_ext_any_gte_frame = f;
+    for (int i = 0; i < ws_ext_renderer_count; i++)
+        if ((ra & 0x1FFFFFFFu) == ws_ext_renderers[i]) { ws_ext_hit_frame = f; break; }
+}
+/* A 3D interior frame: GTE active this frame but no exterior terrain renderer
+ * has run recently. Interiors render wide, but must NOT edge-expand (that moved
+ * the room walls and left them missing). */
+static int ws_interior_now(void) {
+    if (ws_ext_renderer_count <= 0) return 0;
+    uint32_t f = (uint32_t)s_frame_count;
+    return f - ws_ext_any_gte_frame <= 2u && f - ws_ext_hit_frame > 2u;
+}
+
 int gpu_ws_present_native_43(void) {
     if (!ws_engaged()) return 0;
+    /* Interiors stay WIDE (render what exists), but the edge-expand is
+     * suppressed for them in psx_ws_prim_in_backdrop via ws_interior_now(). */
     if (s_ws_native_scene_predicate && s_ws_native_scene_predicate())
         return 1;
     int game_mode = ws_game_mode();
@@ -1506,6 +1565,16 @@ int32_t psx_ws_player_x_bound(int32_t vanilla)
     const int margin = psx_ws_x_margin();
     if (margin <= 0) return vanilla;
     return (int32_t)(((int64_t)vanilla * (320 + 2 * margin)) / 320);
+}
+
+/* [widescreen.worldmap] native-wide tile-window rect widen (see gpu.h). */
+int32_t psx_ws_worldmap_rect_left(int32_t vanilla) {
+    const int m = psx_ws_x_margin();
+    return m > 0 ? vanilla - (int32_t)m : vanilla;
+}
+int32_t psx_ws_worldmap_rect_width(int32_t vanilla) {
+    const int m = psx_ws_x_margin();
+    return m > 0 ? vanilla + (int32_t)(2 * m) : vanilla;
 }
 
 #define WS_SIGNED_BOUND_MAX 64
@@ -2905,7 +2974,7 @@ int psx_ws_prim_in_backdrop(void) {
     /* Explicit title provenance outranks the legacy draw-order heuristic.
      * Early-sorted world sprites must not be stretched into the reveal. */
     if (ws_tagged_world_primitive()) return 0;
-    if (ws_nw_textured_edges) {
+    if (ws_nw_textured_edges && !ws_interior_now() && ws_textured_edges_allowed()) {
         uint32_t op = (gp0_cmd_buf[0] >> 24) & 0xFFu;
         if (op >= 0x20u && op <= 0x3Fu && (op & 0x04u))
             return 2; /* GL gate: expand only vertices beyond canonical edges */

@@ -104,6 +104,9 @@ struct CodeGenConfig {
     std::set<uint32_t> ws_cull_bias_sites;
     // Lower endpoint counterpart: addi/addiu immediate minus activation margin.
     std::set<uint32_t> ws_cull_bias_lower_sites;
+    // [widescreen.worldmap] tile-window rect widen (left - margin; width + 2*margin).
+    std::set<uint32_t> ws_worldmap_left_sites;
+    std::set<uint32_t> ws_worldmap_width_sites;
     std::set<uint32_t> ws_cull_range_sites;
     std::set<uint32_t> ws_cull_a1_sites;
     std::set<uint32_t> ws_cull_screen_x_sites;

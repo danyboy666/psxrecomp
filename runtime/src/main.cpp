@@ -1957,6 +1957,11 @@ extern "C" int psx_mod_set_adaptive_display_aspect(
  */
 static PSXModSessionBaseline g_mod_owned_baseline;
 
+/* [widescreen] nw_projection_correction is a game config baseline, not a mod
+ * session setting: remember it so reset_mod_owned_presentation() restores the
+ * configured value instead of forcing 0 on session start. */
+static int g_ws_projection_correction_cfg = 0;
+
 static void reset_mod_owned_presentation(void) {
     psx_mod_internal_resolution_reset();
     psx_local_mouse_clear();
@@ -1996,7 +2001,7 @@ static void reset_mod_owned_presentation(void) {
     psx_mod_set_world_scene_predicate(nullptr);
     gpu_ws_set_native_scene_predicate(nullptr);
     /* Projection recovery and its clipping belong to this session's mod. */
-    psx_mod_set_native_wide_projection_correction(0);
+    psx_mod_set_native_wide_projection_correction(g_ws_projection_correction_cfg);
     psx_mod_set_retained_scene_predicate(nullptr);
     psx_mod_set_adaptive_backdrop_preload(0);
     (void)psx_mod_set_draw_distance_clamp(0);
@@ -2250,6 +2255,8 @@ extern "C" void gpu_ws_set_netplay_local_viewport(int enabled, int slot);
 extern "C" int gpu_ws_netplay_local_viewport_base_x(void);
 extern "C" int gpu_ws_netplay_local_viewport_width(void);
 extern "C" void gpu_ws_set_nw_textured_edges(int on, int scale_pct);
+extern "C" void gpu_ws_set_exterior_renderers(const uint32_t *addrs, int count);
+extern "C" void gpu_ws_set_textured_edge_renderers(const uint32_t *addrs, int count);
 extern "C" void gpu_ws_set_signed_x_bound_sites(const uint32_t*, const uint32_t*, int);
 extern "C" void gpu_ws_set_masked_reject_sites(const uint32_t*, const uint32_t*, const uint32_t*, int);
 /* Widescreen engages at game entry (fntrace_is_game_started): the BIOS boot
@@ -19695,6 +19702,10 @@ int main(int argc, char** argv) {
                                   gc.ws_bg2d_packet_cap);
             /* [widescreen] gte_game_mode — 3D-title gameplay detector (Ape). */
             gpu_ws_set_gte_game_mode(gc.ws_gte_game_mode ? 1 : 0);
+            gpu_ws_set_exterior_renderers(gc.ws_exterior_renderers.data(),
+                                          (int)gc.ws_exterior_renderers.size());
+            gpu_ws_set_textured_edge_renderers(gc.ws_textured_edge_renderers.data(),
+                                               (int)gc.ws_textured_edge_renderers.size());
             gpu_ws_set_precise_nclip(gc.ws_precise_nclip ? 1 : 0);
             gpu_ws_set_gameplay_state_gate(
                 gc.ws_gameplay_state_addr,
@@ -19723,6 +19734,14 @@ int main(int argc, char** argv) {
             gpu_ws_set_nw_phase_backdrop(gc.ws_nw_phase_backdrop ? 1 : 0);
             gpu_ws_set_nw_textured_edges(gc.ws_nw_textured_edges ? 1 : 0,
                                          gc.ws_nw_textured_edge_scale);
+            /* [widescreen] nw_projection_correction — recover the PS1-clamped
+             * +/-1024 projected X so real edge-crossing geometry (room walls,
+             * town/arena floors) renders into the wide surface instead of
+             * being chopped. Real assets only; empty space stays black. */
+            g_ws_projection_correction_cfg =
+                gc.ws_nw_projection_correction ? 1 : 0;
+            psx_mod_set_native_wide_projection_correction(
+                g_ws_projection_correction_cfg);
             gl_renderer_set_wide_fast(gc.ws_nw_full_mirror ? 0 : 1);
             {
                 std::vector<uint32_t> addresses, expected;

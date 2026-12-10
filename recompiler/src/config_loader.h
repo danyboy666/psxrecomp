@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <array>
 #include <filesystem>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -1339,6 +1340,12 @@ struct GameConfig {
     // (native-wide engages); genuine full-2D screens (save/options) still
     // pillarbox 4:3. Runtime-only — no regen required. Off by default.
     bool ws_gte_game_mode = false;
+    // [widescreen] exterior_renderers: 3D frames whose GTE RA is not one of
+    // these are bounded interiors -> present 4:3. Empty = disabled.
+    std::vector<uint32_t> ws_exterior_renderers;
+    // [widescreen] textured_edge_renderers: restrict nw_textured_edges to
+    // frames projected by these GTE renderer RAs. Empty = every 3D frame.
+    std::vector<uint32_t> ws_textured_edge_renderers;
 
     // [widescreen] precise_nclip — use the runtime's unsaturated GTE projection
     // provenance for NCLIP/backface tests while classic adaptive widescreen is
@@ -1408,6 +1415,13 @@ struct GameConfig {
     // transformed in the mirror.
     bool ws_nw_full_mirror = false;
 
+    // Recover PS1-clamped (+/-1024) projected X at the wider FOV. Real walls,
+    // arena floors and town geometry that cross the 4:3 edge are clamped by
+    // the hardware and appear chopped; this restores their true X so the wide
+    // surface shows the geometry the game actually authored. Off by default
+    // (needs PGXP projection provenance).
+    bool ws_nw_projection_correction = false;
+
     // [[widescreen.signed_x_bound]] guarded LUI signed-Q16 bounds or ADDIU/ORI
     // rt,zero,imm screen-pixel bounds. Both remain identity in 4:3/menus/FMV.
     // Shared by static codegen, overlay JIT, and interpreter.
@@ -1475,6 +1489,13 @@ struct GameConfig {
     //   reveal pixels once before the new stage background is submitted.
     uint32_t ws_bg2d_init_func    = 0;
     uint32_t ws_bg2d_packet_cap       = 1000;
+
+    // [widescreen.worldmap] -- native-wide visible-rect widen for a tile-window
+    // renderer. left_site: `addiu rd,zero,imm` whose imm is the rect LEFT edge
+    // (imm -> imm - margin when native-wide). width_site: same form, the rect
+    // WIDTH (imm -> imm + 2*margin). Identity at 4:3 / stretch (margin 0).
+    std::vector<uint32_t> ws_worldmap_left_sites;
+    std::vector<uint32_t> ws_worldmap_width_sites;
 
     // [widescreen.cull] bgez_sites -- `bgez SX, keep` sites of a signed
     // per-vertex left-edge chain (`bgez x0,keep; ...; bltz xN,reject`). Keeps

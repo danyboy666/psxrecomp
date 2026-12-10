@@ -191,6 +191,17 @@ int psx_ws_backdrop_x(int x) {
 int psx_ws_x_margin(void) {
     return g_cbs.ws_x_margin ? g_cbs.ws_x_margin() : 0;
 }
+/* Native-wide world-map tile-window rect widen. Self-contained (depends only on
+ * psx_ws_x_margin) so overlay DLLs link; identity at margin 0. MUST stay
+ * byte-for-byte identical to the gpu.c implementations. */
+int32_t psx_ws_worldmap_rect_left(int32_t vanilla) {
+    int m = psx_ws_x_margin();
+    return m > 0 ? vanilla - (int32_t)m : vanilla;
+}
+int32_t psx_ws_worldmap_rect_width(int32_t vanilla) {
+    int m = psx_ws_x_margin();
+    return m > 0 ? vanilla + (int32_t)(2 * m) : vanilla;
+}
 /* Shared render-funnel screen-X cull widening ([widescreen.cull] auto_screen_x).
  * The recompiler emits `rt = psx_ws_cull_sltiu(sx, imm)` at every width-compare
  * cull site, INCLUDING in overlay-resident code, so the overlay DLL must define

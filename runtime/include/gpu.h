@@ -325,6 +325,17 @@ void gpu_ws_set_cull_guard_pixels(int pixels);
 /* Bias/range activation-window margin. This may include an additional
  * resident-object lead while render/terrain paths retain psx_ws_x_margin(). */
 int  psx_ws_activation_margin(void);
+/* [widescreen.worldmap] tile-window rect widen: left -> left - margin,
+ * width -> width + 2*margin while native-wide; identity at 4:3 / stretch. */
+int32_t psx_ws_worldmap_rect_left(int32_t vanilla);
+int32_t psx_ws_worldmap_rect_width(int32_t vanilla);
+/* [widescreen] exterior_renderers: 3D frames whose GTE RA is not one of these
+ * are bounded interiors and present 4:3. */
+void gpu_ws_set_exterior_renderers(const uint32_t *addrs, int count);
+/* [widescreen] textured_edge_renderers: limit nw_textured_edges to frames
+ * projected by these renderer RAs (empty = all). */
+void gpu_ws_set_textured_edge_renderers(const uint32_t *addrs, int count);
+void psx_ws_note_gte_ra(uint32_t ra);
 void gpu_ws_set_activation_guard_pixels(int pixels);
 void gpu_ws_set_explicit_cull_sites(const uint32_t *bias, int nbias,
                                     const uint32_t *slti, int nslti,
