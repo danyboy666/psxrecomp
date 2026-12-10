@@ -2257,6 +2257,7 @@ extern "C" int gpu_ws_netplay_local_viewport_width(void);
 extern "C" void gpu_ws_set_nw_textured_edges(int on, int scale_pct);
 extern "C" void gpu_ws_set_exterior_renderers(const uint32_t *addrs, int count);
 extern "C" void gpu_ws_set_textured_edge_renderers(const uint32_t *addrs, int count);
+extern "C" void gpu_ws_set_battle_renderers(const uint32_t *addrs, int count);
 extern "C" void gpu_ws_set_signed_x_bound_sites(const uint32_t*, const uint32_t*, int);
 extern "C" void gpu_ws_set_masked_reject_sites(const uint32_t*, const uint32_t*, const uint32_t*, int);
 /* Widescreen engages at game entry (fntrace_is_game_started): the BIOS boot
@@ -19706,6 +19707,8 @@ int main(int argc, char** argv) {
                                           (int)gc.ws_exterior_renderers.size());
             gpu_ws_set_textured_edge_renderers(gc.ws_textured_edge_renderers.data(),
                                                (int)gc.ws_textured_edge_renderers.size());
+            gpu_ws_set_battle_renderers(gc.ws_battle_renderers.data(),
+                                        (int)gc.ws_battle_renderers.size());
             gpu_ws_set_precise_nclip(gc.ws_precise_nclip ? 1 : 0);
             gpu_ws_set_gameplay_state_gate(
                 gc.ws_gameplay_state_addr,

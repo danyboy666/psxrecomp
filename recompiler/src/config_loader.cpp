@@ -1978,6 +1978,7 @@ GameConfig load_game_config(const fs::path& config_path_in) {
     bool ws_gte_game_mode = false;
     std::vector<uint32_t> ws_exterior_renderers;
     std::vector<uint32_t> ws_textured_edge_renderers;
+    std::vector<uint32_t> ws_battle_renderers;
     bool ws_precise_nclip = false;
     uint32_t ws_gameplay_state_addr = 0;
     std::vector<uint32_t> ws_gameplay_state_values;
@@ -2161,6 +2162,10 @@ GameConfig load_game_config(const fs::path& config_path_in) {
             for (const auto& a : toml::find<std::vector<std::string>>(ws, "textured_edge_renderers"))
                 ws_textured_edge_renderers.push_back(
                     parse_hex(a, "widescreen.textured_edge_renderers"));
+        if (ws.contains("battle_renderers"))
+            for (const auto& a : toml::find<std::vector<std::string>>(ws, "battle_renderers"))
+                ws_battle_renderers.push_back(
+                    parse_hex(a, "widescreen.battle_renderers"));
         if (ws.contains("precise_nclip"))
             ws_precise_nclip = toml::find<bool>(ws, "precise_nclip");
         const bool has_gameplay_state_addr = ws.contains("gameplay_state_addr");
@@ -2867,6 +2872,7 @@ GameConfig load_game_config(const fs::path& config_path_in) {
         /*ws_gte_game_mode*/      ws_gte_game_mode,
         /*ws_exterior_renderers*/ ws_exterior_renderers,
         /*ws_textured_edge_renderers*/ ws_textured_edge_renderers,
+        /*ws_battle_renderers*/ ws_battle_renderers,
         /*ws_precise_nclip*/      ws_precise_nclip,
         /*ws_gameplay_state_addr*/ ws_gameplay_state_addr,
         /*ws_gameplay_state_values*/ ws_gameplay_state_values,

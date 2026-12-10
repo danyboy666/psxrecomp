@@ -1346,6 +1346,9 @@ struct GameConfig {
     // [widescreen] textured_edge_renderers: restrict nw_textured_edges to
     // frames projected by these GTE renderer RAs. Empty = every 3D frame.
     std::vector<uint32_t> ws_textured_edge_renderers;
+    // [widescreen] battle_renderers: keep native-wide after these battle GTE
+    // renderer RAs (post-battle EXP/result screen 4:3 pillars).
+    std::vector<uint32_t> ws_battle_renderers;
 
     // [widescreen] precise_nclip — use the runtime's unsaturated GTE projection
     // provenance for NCLIP/backface tests while classic adaptive widescreen is

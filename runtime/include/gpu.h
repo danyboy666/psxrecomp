@@ -335,6 +335,9 @@ void gpu_ws_set_exterior_renderers(const uint32_t *addrs, int count);
 /* [widescreen] textured_edge_renderers: limit nw_textured_edges to frames
  * projected by these renderer RAs (empty = all). */
 void gpu_ws_set_textured_edge_renderers(const uint32_t *addrs, int count);
+/* [widescreen] battle_renderers: keep native-wide for ~60s after these GTE
+ * renderer RAs (post-battle EXP/result screen). */
+void gpu_ws_set_battle_renderers(const uint32_t *addrs, int count);
 void psx_ws_note_gte_ra(uint32_t ra);
 void gpu_ws_set_activation_guard_pixels(int pixels);
 void gpu_ws_set_explicit_cull_sites(const uint32_t *bias, int nbias,

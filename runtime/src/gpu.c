@@ -322,6 +322,26 @@ static int ws_gameplay_state_value_count = 0;
  * intro-cutscene flicker). Only a genuine full-2D screen — no GTE projection for
  * this many consecutive frames (save/options/memory-card) — reverts to 4:3. */
 #define WS_GTE_GAME_MODE_HYSTERESIS 600u   /* ~4s: hold wide across battle entry and the post-battle EXP screen */
+/* The post-battle EXP/result screen stops projecting 3D geometry, so the
+ * generic hold above expires while the player reads it. Keep native-wide for
+ * this long after the battle renderer last ran, so the result screen and the
+ * return to the field never show the 4:3 black pillars. */
+#define WS_GTE_BATTLE_HOLD 3600u           /* ~60s after the last battle frame */
+#define WS_BATTLE_RENDERERS_MAX 8
+static uint32_t ws_battle_renderers[WS_BATTLE_RENDERERS_MAX];
+static int      ws_battle_renderer_count = 0;
+static uint32_t ws_battle_frame = (uint32_t)-1000;
+void gpu_ws_set_battle_renderers(const uint32_t *addrs, int count) {
+    if (count < 0) count = 0;
+    if (count > WS_BATTLE_RENDERERS_MAX) count = WS_BATTLE_RENDERERS_MAX;
+    ws_battle_renderer_count = count;
+    for (int i = 0; i < count; i++) ws_battle_renderers[i] = addrs[i] & 0x1FFFFFFFu;
+    ws_battle_frame = (uint32_t)-1000;
+}
+static int ws_battle_recent(void) {
+    if (ws_battle_renderer_count <= 0) return 0;
+    return (uint32_t)s_frame_count - ws_battle_frame <= WS_GTE_BATTLE_HOLD;
+}
 void gpu_ws_set_gte_game_mode(int on) { ws_gte_game_mode_cfg = on ? 1 : 0; }
 void gpu_pgxp_rederive_enable(void);
 void gpu_ws_set_precise_nclip(int on) {
@@ -439,6 +459,9 @@ static int ws_game_mode(void) {
      * wide. gte_game_mode still gates the feature. */
     if (ws_gte_game_mode_cfg &&
         (uint32_t)s_frame_count - ws_last_world3d_stamp <= WS_GTE_GAME_MODE_HYSTERESIS) return 1;
+    /* Battle result/EXP screens: keep the wide presentation long enough to
+     * read them; nothing else in the game is affected. */
+    if (ws_battle_recent()) return 1;
     return (uint32_t)s_frame_count - ws_last_tag_stamp <= 2;
 }
 
@@ -555,6 +578,8 @@ static int ws_textured_edges_allowed(void) {
 void psx_ws_note_gte_ra(uint32_t ra) {
     if (!ws_engaged()) return;
     uint32_t f = (uint32_t)s_frame_count;
+    for (int i = 0; i < ws_battle_renderer_count; i++)
+        if ((ra & 0x1FFFFFFFu) == ws_battle_renderers[i]) { ws_battle_frame = f; break; }
     for (int i = 0; i < ws_edge_renderer_count; i++)
         if ((ra & 0x1FFFFFFFu) == ws_edge_renderers[i]) { ws_edge_hit_frame = f; break; }
     if (ws_ext_renderer_count <= 0) return;
