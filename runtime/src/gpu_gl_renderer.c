@@ -3331,7 +3331,20 @@ static int bd_prim_gate(const int *xs, int n, int textured) {
      * Stretch those only in the native-wide mirror: the canonical framebuffer
      * remains byte-for-byte 4:3, while the flat backdrop reaches the reveal
      * margins. Opt-in because flat foreground geometry is title-dependent. */
-    if (!textured && ctx_flat_backdrop()) return 1;
+    if (!textured && ctx_flat_backdrop()) {
+        int native_w = g_wide_w - 2 * g_wide_off;
+        if (native_w <= 0) return 0;
+        int lo = xs[0], hi = xs[0];
+        for (int i = 1; i < n; i++) { if (xs[i] < lo) lo = xs[i]; if (xs[i] > hi) hi = xs[i]; }
+        /* A full-frame backdrop (sky/ground band) fills the margins by scaling
+         * about the screen centre. A smaller flat quad near the 4:3 edge (a
+         * doorway opening) must NOT be centre-scaled: gate 1 shifts it outward
+         * and leaves a sky-filled gap at the seam (DW7's village doors showed
+         * black | sky | black). Expand those anchored to the canonical edges
+         * (gate 2) instead: their edge content continues, nothing shifts. */
+        if ((hi - lo) >= native_w * 3 / 4) return 1;
+        return 2;
+    }
     if (g_ws_bd_phase_mode != 0) return ctx_prim_in_backdrop();  /* default: precise address gate */
     /* mode 0: legacy tag+narrow heuristic (kept for comparison) */
     int native_w = g_wide_w - 2 * g_wide_off;
@@ -10438,6 +10451,33 @@ static void wide_blit_center(GLuint wide_fbo, int base_x, int disp_y, int disp_h
  * disp_y+disp_h] region into the letterbox, V-flipped like present_vram (FBO y
  * bottom-origin → window top). Returns 0 if there's no wide surface for base_x
  * (caller falls back). disp_x is the displayed buffer base (the wide-surface key). */
+/* Copy only the synthetic left/right margin strips from the last-drawn wide
+ * surface into the one being presented. DW7 double-buffers two VRAM bases and,
+ * on a paused frame (dialogue/menu), only one receives the frame's 3D draws;
+ * the displayed one can have black margins. The centre (and any 2D menu drawn
+ * there) must stay the DISPLAYED buffer's, so only the margins are copied. */
+static void wide_copy_margins_from(GLuint src_fbo, GLuint dst_fbo) {
+    if (!p_glBlitFramebuffer || !src_fbo || !dst_fbo || src_fbo == dst_fbo) return;
+    if (g_wide_w <= 0 || g_wide_off <= 0) return;
+    /* The two wide surfaces can be allocated at different internal scales
+     * (dynamic resolution). Blit in each FBO's OWN pixels, or the copied strip
+     * is magnified/minified relative to the centre. */
+    int srcS = s_out_scale, dstS = s_out_scale;
+    for (int i = 0; i < WIDE_MAX_SURF; i++) {
+        if (s_wide_fbo[i] == src_fbo) srcS = s_wide_as[i] > 0 ? s_wide_as[i] : s_out_scale;
+        if (s_wide_fbo[i] == dst_fbo) dstS = s_wide_as[i] > 0 ? s_wide_as[i] : s_out_scale;
+    }
+    const int sW = g_wide_w * srcS, sH = VRAM_H * srcS, sm = g_wide_off * srcS;
+    const int dW = g_wide_w * dstS, dH = VRAM_H * dstS, dm = g_wide_off * dstS;
+    if (sm <= 0 || sm * 2 >= sW || dm <= 0 || dm * 2 >= dW) return;
+    p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, src_fbo);
+    p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, dst_fbo);
+    p_glBlitFramebuffer(0, 0, sm, sH, 0, 0, dm, dH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    p_glBlitFramebuffer(sW - sm, 0, sW, sH, dW - dm, 0, dW, dH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, 0);
+    p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, 0);
+}
+
 static int present_wide_fbo_impl(int disp_x, int disp_y, int disp_h, int linear) {
     if (rth_record_mode()) {
         /* The caller falls back to the CPU path on 0: answer from the mirror. */
@@ -10469,6 +10509,22 @@ static int present_wide_fbo_impl(int disp_x, int disp_y, int disp_h, int linear)
     flush_tex_batch();
     flush_cpu_upload();
     hiw_flush_queue();   /* windowed: queued wide mirrors */
+    /* Refill only the side margins from the SURFACE THE 3D SCENE WAS DRAWN INTO
+     * (same frame, same scene). Skip when the displayed buffer itself received a
+     * real 3D draw recently: its sides are already correct and copying the
+     * next frame's surface would put the sides one frame ahead (the seam seen
+     * while moving). Only hidden-work-buffer scenes (dialogue/menu/battle
+     * intro) need the copy. */
+    if (g_wide_w > 0 && !psx_ws_scene_recent((uint32_t)disp_x)) {
+        const int sbase = (int)psx_ws_scene_base();
+        if (sbase >= 0 && sbase != disp_x) {
+            for (int i = 0; i < WIDE_MAX_SURF; i++)
+                if (s_wide_fbo[i] && s_wide_base[i] == sbase) {
+                    wide_copy_margins_from(s_wide_fbo[i], fbo);
+                    break;
+                }
+        }
+    }
     if (!s_native_surface_enabled && s_force_present_remaining <= 0 &&
         s_last_present_path == GL_PRES_WIDE &&
         s_last_dx == disp_x && s_last_dy == disp_y &&
@@ -10490,7 +10546,19 @@ static int present_wide_fbo_impl(int disp_x, int disp_y, int disp_h, int linear)
     gl_perf_present_enter();
     int ww = 0, wh = 0; SDL_GL_GetDrawableSize(s_win, &ww, &wh);
     int lx, ly, lw, lh;
-    letterbox_rect(ww, wh, &lx, &ly, &lw, &lh);
+    /* The wide surface's own width vs its canonical centre encodes the aspect
+     * it was authored for (4:3 * wide/base). Derive the destination from that,
+     * not from the stored display aspect: a menu/dialog display-mode change
+     * clamps the stored aspect to 4:3 and would box the wide frame (black
+     * pillars + flicker). Correct for any chosen ratio. */
+    {
+        const int base_w = g_wide_w - 2 * g_wide_off;
+        if (base_w > 0 && g_wide_w > 0)
+            letterbox_rect_aspect(ww, wh, 4 * g_wide_w, 3 * base_w,
+                                  &lx, &ly, &lw, &lh);
+        else
+            letterbox_rect(ww, wh, &lx, &ly, &lw, &lh);
+    }
     wide_blit_center(fbo, disp_x, disp_y, disp_h);   /* fast-path: authoritative centre */
 
     p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, 0);

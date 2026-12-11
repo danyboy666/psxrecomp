@@ -222,6 +222,11 @@ static uint32_t ws_ui_rankdrop_count;
  * in native-wide mode. */
 static int      ws_mode    = 0;
 static int      ws_cfg_num = 4, ws_cfg_den = 3;
+/* The aspect the wide surface is authored for. The present must letterbox the
+ * wide blit to THIS aspect, not the transient display aspect (a menu/dialog
+ * display-mode change can clamp that to 4:3 and box the wide frame). */
+int gpu_ws_aspect_num(void) { return ws_cfg_num; }
+int gpu_ws_aspect_den(void) { return ws_cfg_den; }
 static void ws_nw_sync_target(void);
 
 #define WS_TAG_BUCKETS 4096                  /* power of two */
@@ -326,11 +331,41 @@ static int ws_gameplay_state_value_count = 0;
  * generic hold above expires while the player reads it. Keep native-wide for
  * this long after the battle renderer last ran, so the result screen and the
  * return to the field never show the 4:3 black pillars. */
-#define WS_GTE_BATTLE_HOLD 3600u           /* ~60s after the last battle frame */
+#define WS_GTE_BATTLE_HOLD 108000u          /* ~30min after the last battle frame: the
+                                             * EXP/result screen must never fall back
+                                             * to 4:3 black bars while reading it. */
 #define WS_BATTLE_RENDERERS_MAX 8
 static uint32_t ws_battle_renderers[WS_BATTLE_RENDERERS_MAX];
 static int      ws_battle_renderer_count = 0;
 static uint32_t ws_battle_frame = (uint32_t)-1000;
+/* VRAM base the GTE 3D scene is drawn into (DW7: the hidden work buffer). */
+static uint32_t ws_scene_base = 0xFFFFFFFFu;
+uint32_t psx_ws_scene_base(void) { return ws_scene_base; }
+/* Per-base frame of the last real GTE 3D draw. A displayed buffer that got a
+ * 3D draw recently already has valid (same-resolution) side pixels; only a
+ * buffer showing a 2D copy of the hidden work buffer needs the side copy. */
+#define WS_SCENE_BASES 8
+static uint32_t ws_scene_tab_base[WS_SCENE_BASES];
+static uint32_t ws_scene_tab_frame[WS_SCENE_BASES];
+static int      ws_scene_tab_n = 0;
+static void ws_note_scene_draw(uint32_t base, uint32_t f) {
+    for (int i = 0; i < ws_scene_tab_n; i++)
+        if (ws_scene_tab_base[i] == base) { ws_scene_tab_frame[i] = f; return; }
+    if (ws_scene_tab_n < WS_SCENE_BASES) {
+        ws_scene_tab_base[ws_scene_tab_n] = base;
+        ws_scene_tab_frame[ws_scene_tab_n] = f;
+        ws_scene_tab_n++;
+    } else {
+        ws_scene_tab_base[WS_SCENE_BASES - 1] = base;
+        ws_scene_tab_frame[WS_SCENE_BASES - 1] = f;
+    }
+}
+int psx_ws_scene_recent(uint32_t base) {
+    for (int i = 0; i < ws_scene_tab_n; i++)
+        if (ws_scene_tab_base[i] == base)
+            return (uint32_t)s_frame_count - ws_scene_tab_frame[i] <= 3u;
+    return 0;
+}
 void gpu_ws_set_battle_renderers(const uint32_t *addrs, int count) {
     if (count < 0) count = 0;
     if (count > WS_BATTLE_RENDERERS_MAX) count = WS_BATTLE_RENDERERS_MAX;
@@ -575,9 +610,20 @@ static int ws_textured_edges_allowed(void) {
     if (ws_edge_renderer_count <= 0) return 1;
     return (uint32_t)s_frame_count - ws_edge_hit_frame <= 2u;
 }
+/* Forward: the GP0 draw-area base, defined with the GPU state below. Used by
+ * psx_ws_note_gte_ra to remember where the 3D scene is being drawn. */
+static uint32_t draw_area_left, draw_area_top;
+
 void psx_ws_note_gte_ra(uint32_t ra) {
     if (!ws_engaged()) return;
     uint32_t f = (uint32_t)s_frame_count;
+    /* Remember which VRAM buffer the 3D scene is being drawn into. DW7 renders
+     * the world into a hidden work buffer (x=0) and then copies it into the
+     * display buffers; the present uses this base's wide surface for the side
+     * strips so they always belong to the same frame/scene. */
+    /* The wide present reads this base's surface for the side strips. */
+    ws_scene_base = draw_area_left;
+    ws_note_scene_draw(draw_area_left, f);
     for (int i = 0; i < ws_battle_renderer_count; i++)
         if ((ra & 0x1FFFFFFFu) == ws_battle_renderers[i]) { ws_battle_frame = f; break; }
     for (int i = 0; i < ws_edge_renderer_count; i++)
@@ -3791,6 +3837,10 @@ static void ws_nw_sync_target(void) {
 static void ws_clear_all_reveal_margins(void) {
     for (int i = 0; i < ws_fb_n; i++)
         gr_wide_clear_margins((int)ws_fb_base[i], 0, 512, 0, 3);
+    /* The synthetic sides were just blacked. Force the next presents to refill
+     * them from the scene's surface (battle-end result, scene transitions) until
+     * a fresh 3D draw re-establishes the per-buffer recency. */
+    ws_scene_tab_n = 0;
 }
 
 static void ws_clear_tagged_rect_reveal(int y, int h) {
@@ -6064,7 +6114,12 @@ static void gp0_exec_fill_rect(void) {
 
     /* Native-wide: when the game clears a display buffer, clear the full width
      * of that buffer's wide surface over the same rows — refreshing the centred
-     * content region and keeping the revealed margins clean. */
+     * content region and keeping the revealed margins clean. A BLACK fill is
+     * the per-frame framebuffer clear: wiping the synthetic margins there drops
+     * them to black on the buffer being drawn, and a paused dialogue never
+     * redraws the 3D room, so the two double-buffered wide surfaces alternate
+     * filled/black (the margin flicker). Keep the margins on black clears; real
+     * geometry still overwrites them and scene transitions clear them. */
     int local_base = 0;
     if (ws_native_wide_active() &&
         (ws_is_fb_base(dst_x) ||
@@ -7741,11 +7796,6 @@ static void gp1_ack_irq1(void) {
 static void gp1_display_enable(uint32_t val) {
     /* GP1(03h): Display enable — bit 0: 0=on, 1=off */
     uint32_t next_disabled = val & 1;
-    /* Native-wide reveal pixels have no guest-VRAM backing, so they cannot be
-     * reconstructed from the canonical framebuffer after a scene change. Treat
-     * the guest's ON->OFF transition as invalidation of those synthetic strips.
-     * This is deliberately transition-scoped: MMX6 retains valid background
-     * pixels across ordinary frames, so per-frame clearing pillarboxes gameplay. */
     if (ws_clear_reveal && next_disabled && !display_disabled && ws_mode == 2) {
         ws_clear_all_reveal_margins();
     }
