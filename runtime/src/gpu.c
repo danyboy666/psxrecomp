@@ -366,6 +366,15 @@ int psx_ws_scene_recent(uint32_t base) {
             return (uint32_t)s_frame_count - ws_scene_tab_frame[i] <= 3u;
     return 0;
 }
+/* 1 while the 3D scene is being redrawn every frame; 0 on a paused 2D frame. */
+int psx_ws_scene_live(void) {
+    if (ws_scene_base == 0xFFFFFFFFu) return 0;
+    return psx_ws_scene_recent(ws_scene_base);
+}
+/* 1 when gameplay actors are on screen (sprite tags; never on intro/title). */
+int psx_ws_gameplay_tagged(void) {
+    return (uint32_t)s_frame_count - ws_last_tag_stamp <= 4u;
+}
 void gpu_ws_set_battle_renderers(const uint32_t *addrs, int count) {
     if (count < 0) count = 0;
     if (count > WS_BATTLE_RENDERERS_MAX) count = WS_BATTLE_RENDERERS_MAX;
@@ -651,6 +660,11 @@ int gpu_ws_present_native_43(void) {
     int game_mode = ws_game_mode();
     if (!game_mode) ws_scene_latch.confirmed = 0;
     int native_43 = !game_mode || ws_2d_only_scene();
+    /* No mod installs a retained-scene predicate in this project, so the
+     * post-battle hold documented above never ran and the EXP/result screen
+     * fell back to 4:3 black pillars. The battle renderer's own frame stamp is
+     * the retained-scene signal: after it ran, keep 2D-only screens wide. */
+    if (native_43 && ws_mode == 2 && ws_battle_recent()) return 0;
     int hold_enabled = ws_mode == 2 && s_ws_retained_scene_predicate != NULL;
     if (!hold_enabled && native_43) return 1;      /* unchanged default */
     uint32_t f = (uint32_t)s_frame_count;
@@ -3493,7 +3507,19 @@ static int ws_nw_backdrop = 0;
 void gpu_ws_set_nw_backdrop(int on) { ws_nw_backdrop = on ? 1 : 0; }
 static int ws_nw_flat_backdrop = 0;
 void gpu_ws_set_nw_flat_backdrop(int on) { ws_nw_flat_backdrop = on ? 1 : 0; }
-int gpu_ws_nw_flat_backdrop_enabled(void) { return ws_nw_flat_backdrop; }
+int gpu_ws_nw_flat_backdrop_enabled(void) {
+    if (!ws_nw_flat_backdrop) return 0;
+    /* The flat backdrop stretch fills the 16:9 margins with the authored sky.
+     * It must only run on gameplay exteriors: the intro/title also projects
+     * world-scale 3D, and stretching its flat background painted the title's
+     * blue into the side bars. A gameplay exterior is an exterior renderer hit
+     * that is NOT the world-map/edge-fill renderer (0x801331F0 draws the intro
+     * too). Interiors are already excluded by the backdrop address gate. */
+    uint32_t f = (uint32_t)s_frame_count;
+    return f - ws_ext_hit_frame <= 2u && f - ws_edge_hit_frame > 2u;
+}
+/* Live gameplay-world signal (false at boot, true in intro + gameplay). */
+int psx_ws_game_mode_live(void) { return ws_game_mode(); }
 static int ws_nw_backdrop_stretch_quad(int32_t *vx, const int32_t *vy) {
     if (!ws_nw_backdrop || !ws_native_wide_active() || ws_nw_explicit_hud_delta(NULL)) return 0;
     int32_t extra = ws_nw_extra();
@@ -6125,7 +6151,10 @@ static void gp0_exec_fill_rect(void) {
         (ws_is_fb_base(dst_x) ||
          (ws_local_viewport_draw_target(&local_base) &&
           dst_x == (uint32_t)local_base))) {
-        gr_wide_clear((int)dst_x, (int)dst_y, (int)height, color16);
+        /* Paused frame (post-battle result): nothing repaints the margins, so
+         * wiping them blacked the sides. Live scenes repaint them this frame. */
+        if (!(color16 == 0 && !psx_ws_scene_live()))
+            gr_wide_clear((int)dst_x, (int)dst_y, (int)height, color16);
     }
 }
 
@@ -7796,7 +7825,8 @@ static void gp1_ack_irq1(void) {
 static void gp1_display_enable(uint32_t val) {
     /* GP1(03h): Display enable — bit 0: 0=on, 1=off */
     uint32_t next_disabled = val & 1;
-    if (ws_clear_reveal && next_disabled && !display_disabled && ws_mode == 2) {
+    if (ws_clear_reveal && next_disabled && !display_disabled && ws_mode == 2 &&
+        psx_ws_scene_live()) {
         ws_clear_all_reveal_margins();
     }
     display_disabled = next_disabled;

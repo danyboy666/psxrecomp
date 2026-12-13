@@ -312,6 +312,7 @@ float gl_renderer_get_post_gamma(void);
 /* Select full native-wide mirror rendering instead of the centre-splice fast
  * path. Textured edge expansion needs the complete mirror surface. */
 void gl_renderer_set_wide_fast(int on);
+void gl_renderer_set_nw_full_mirror(int on);
 /* PGXP renderer features (docs/ENHANCEMENTS.md G1.14), all off by default:
  * depth buffer for opaque 3D polygons, perspective-correct Gouraud colour,
  * seam expansion (0 off, 1 = 1 output px above 1x, 2 = 0.5 native px),

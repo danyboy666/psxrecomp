@@ -3423,6 +3423,24 @@ void gl_renderer_pgxp_render_stats(uint64_t *depth_tris, uint64_t *depth_clears,
     if (depth_clears) *depth_clears = s_depth_clears;
     if (seam_tris) *seam_tris = s_seam_tris;
 }
+/* [widescreen] nw_full_mirror: while gameplay actors are on screen (sprite
+ * tags), render the WHOLE wide surface in the mirror and skip the canonical
+ * centre splice, so centre and margins are one consistent image with no 4:3
+ * join. The intro/title/cinematics never tag, so they keep the exact splice
+ * path (and their black 4:3 sides). */
+
+static int s_nw_full_mirror_cfg = 0;
+void gl_renderer_set_nw_full_mirror(int on) { s_nw_full_mirror_cfg = on ? 1 : 0; }
+static int frame_full_mirror(void) {
+    extern int psx_ws_gameplay_tagged(void);
+    static uint32_t f = 0xFFFFFFFFu;
+    static int v = 0;
+    if (f != (uint32_t)s_frame_count) {
+        f = (uint32_t)s_frame_count;
+        v = s_nw_full_mirror_cfg && g_wide_w > 0 && psx_ws_gameplay_tagged();
+    }
+    return v;
+}
 static int wide_fast_center_valid(void) {
     /* An explicitly stretched sky differs inside the canonical viewport too.
      * Keep the full composite for those scenes, including later foreground
@@ -3439,6 +3457,7 @@ static int wide_fast_center_valid(void) {
  * frame over it. Every centre skip and every centre copy (present AND render
  * pass capture) must ask this, never wide_fast_center_valid() alone. */
 static int wide_center_is_canonical(void) {
+    if (frame_full_mirror()) return 0;   /* gameplay: whole-surface mirror */
     return wide_fast_center_valid() && !view_enabled;
 }
 static void wide_blit_center(GLuint wide_fbo, int base_x, int disp_y, int disp_h); /* def below */
@@ -7015,8 +7034,10 @@ void gl_renderer_diag(int *gpu_dirty, int pending[5], int pack[5]) {
  * 4:3 / non-opted games (gpu.c never calls wide_configure for those).
  * ------------------------------------------------------------------------- */
 
+static void margin_snapshot_free(void);
 static void wide_free_all(void) {
     if (s_ctx) hiw_flush_queue();   /* queued mirrors target these surfaces */
+    margin_snapshot_free();
     for (int i = 0; i < WIDE_MAX_SURF; i++) {
         if (s_wide_fbo[i]) { p_glDeleteFramebuffers(1, &s_wide_fbo[i]); s_wide_fbo[i] = 0; }
         if (s_wide_tex[i]) { glDeleteTextures(1, &s_wide_tex[i]); s_wide_tex[i] = 0; }
@@ -10456,17 +10477,15 @@ static void wide_blit_center(GLuint wide_fbo, int base_x, int disp_y, int disp_h
  * on a paused frame (dialogue/menu), only one receives the frame's 3D draws;
  * the displayed one can have black margins. The centre (and any 2D menu drawn
  * there) must stay the DISPLAYED buffer's, so only the margins are copied. */
-static void wide_copy_margins_from(GLuint src_fbo, GLuint dst_fbo) {
+static void wide_copy_margins_from_scaled(GLuint src_fbo, int srcS,
+                                        GLuint dst_fbo, int dstS) {
     if (!p_glBlitFramebuffer || !src_fbo || !dst_fbo || src_fbo == dst_fbo) return;
     if (g_wide_w <= 0 || g_wide_off <= 0) return;
     /* The two wide surfaces can be allocated at different internal scales
      * (dynamic resolution). Blit in each FBO's OWN pixels, or the copied strip
      * is magnified/minified relative to the centre. */
-    int srcS = s_out_scale, dstS = s_out_scale;
-    for (int i = 0; i < WIDE_MAX_SURF; i++) {
-        if (s_wide_fbo[i] == src_fbo) srcS = s_wide_as[i] > 0 ? s_wide_as[i] : s_out_scale;
-        if (s_wide_fbo[i] == dst_fbo) dstS = s_wide_as[i] > 0 ? s_wide_as[i] : s_out_scale;
-    }
+    if (srcS <= 0) srcS = s_out_scale;
+    if (dstS <= 0) dstS = s_out_scale;
     const int sW = g_wide_w * srcS, sH = VRAM_H * srcS, sm = g_wide_off * srcS;
     const int dW = g_wide_w * dstS, dH = VRAM_H * dstS, dm = g_wide_off * dstS;
     if (sm <= 0 || sm * 2 >= sW || dm <= 0 || dm * 2 >= dW) return;
@@ -10476,6 +10495,34 @@ static void wide_copy_margins_from(GLuint src_fbo, GLuint dst_fbo) {
     p_glBlitFramebuffer(sW - sm, 0, sW, sH, dW - dm, 0, dW, dH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, 0);
     p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, 0);
+}
+
+/* [widescreen] One-present-delayed margin snapshot. The game double-buffers
+ * the display: the buffer being presented carries the PREVIOUS frame's centre,
+ * while the work surface already holds this frame's margins. Copying them live
+ * put the sides one frame AHEAD of the centre (the seam seen while walking).
+ * The snapshot is saved at every present and consumed by the next one, so the
+ * sides and the centre describe the same frame. */
+static GLuint s_msnap_fbo = 0, s_msnap_tex = 0, s_msnap_rb = 0;
+static int    s_msnap_scale = 0, s_msnap_valid = 0;
+
+static void margin_snapshot_free(void) {
+    if (s_msnap_fbo) { p_glDeleteFramebuffers(1, &s_msnap_fbo); s_msnap_fbo = 0; }
+    if (s_msnap_tex) { glDeleteTextures(1, &s_msnap_tex); s_msnap_tex = 0; }
+    if (s_msnap_rb)  { p_glDeleteRenderbuffers(1, &s_msnap_rb); s_msnap_rb = 0; }
+    s_msnap_scale = 0;
+    s_msnap_valid = 0;
+}
+
+static void margin_snapshot_save(GLuint src_fbo, int srcS) {
+    if (!p_glBlitFramebuffer || !src_fbo || g_wide_w <= 0 || g_wide_off <= 0) return;
+    if (!s_msnap_fbo || s_msnap_scale != srcS) {
+        margin_snapshot_free();
+        if (!wide_alloc_surface(srcS, &s_msnap_tex, &s_msnap_rb, &s_msnap_fbo)) return;
+        s_msnap_scale = srcS;
+    }
+    wide_copy_margins_from_scaled(src_fbo, srcS, s_msnap_fbo, s_msnap_scale);
+    s_msnap_valid = 1;
 }
 
 static int present_wide_fbo_impl(int disp_x, int disp_y, int disp_h, int linear) {
@@ -10509,18 +10556,26 @@ static int present_wide_fbo_impl(int disp_x, int disp_y, int disp_h, int linear)
     flush_tex_batch();
     flush_cpu_upload();
     hiw_flush_queue();   /* windowed: queued wide mirrors */
-    /* Refill only the side margins from the SURFACE THE 3D SCENE WAS DRAWN INTO
-     * (same frame, same scene). Skip when the displayed buffer itself received a
-     * real 3D draw recently: its sides are already correct and copying the
-     * next frame's surface would put the sides one frame ahead (the seam seen
-     * while moving). Only hidden-work-buffer scenes (dialogue/menu/battle
-     * intro) need the copy. */
-    if (g_wide_w > 0 && !psx_ws_scene_recent((uint32_t)disp_x)) {
+    /* Refill only the side margins from the PREVIOUS present's snapshot of
+     * the surface the 3D scene was drawn into. Skip when the displayed buffer
+     * itself received a real 3D draw recently: its sides are already correct.
+     * Only hidden-work-buffer scenes (dialogue/menu/battle intro) need the
+     * copy, and they need it one frame late (see s_msnap). */
+    if (g_wide_w > 0 && wide_center_is_canonical() &&
+        !psx_ws_scene_recent((uint32_t)disp_x) &&
+        s_msnap_valid && s_msnap_fbo) {
+        wide_copy_margins_from_scaled(s_msnap_fbo, s_msnap_scale, fbo,
+                                      wide_as > 0 ? wide_as : s_out_scale);
+    }
+    /* Feed the snapshot AFTER the copy above: it is consumed one present
+     * later, matching the displayed buffer's one-frame-old centre. */
+    {
         const int sbase = (int)psx_ws_scene_base();
-        if (sbase >= 0 && sbase != disp_x) {
+        if (sbase >= 0) {
             for (int i = 0; i < WIDE_MAX_SURF; i++)
                 if (s_wide_fbo[i] && s_wide_base[i] == sbase) {
-                    wide_copy_margins_from(s_wide_fbo[i], fbo);
+                    margin_snapshot_save(s_wide_fbo[i],
+                        s_wide_as[i] > 0 ? s_wide_as[i] : s_out_scale);
                     break;
                 }
         }

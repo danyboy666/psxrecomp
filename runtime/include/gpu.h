@@ -323,6 +323,9 @@ int  gpu_ws_aspect_den(void);
 uint32_t psx_ws_scene_base(void);
 /* 1 if `base` received a real GTE 3D draw within the last few frames. */
 int psx_ws_scene_recent(uint32_t base);
+int psx_ws_scene_live(void);
+int psx_ws_gameplay_tagged(void);
+int psx_ws_game_mode_live(void);
 /* Netplay own-view mods: while on, psx_ws_x_margin() is 0 (the stock cull)
  * except inside a sandboxed local-view render (render_pass.c sets the scope). */
 void gpu_ws_set_local_view_only(int on);

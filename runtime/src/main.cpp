@@ -19745,7 +19745,8 @@ int main(int argc, char** argv) {
                 gc.ws_nw_projection_correction ? 1 : 0;
             psx_mod_set_native_wide_projection_correction(
                 g_ws_projection_correction_cfg);
-            gl_renderer_set_wide_fast(gc.ws_nw_full_mirror ? 0 : 1);
+            gl_renderer_set_wide_fast(1);
+            gl_renderer_set_nw_full_mirror(gc.ws_nw_full_mirror ? 1 : 0);
             {
                 std::vector<uint32_t> addresses, expected;
                 addresses.reserve(gc.ws_signed_x_bound_sites.size());
