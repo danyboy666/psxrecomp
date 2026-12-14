@@ -1650,6 +1650,9 @@ static const char *PRESENT_FS =
     "uniform int  u_sharp;\n"
     "uniform float u_gamma;\n"
     "uniform int  u_chroma;   /* [video] fmv_chroma_smoothing (24-bit frames) */\n"
+    "/* Join feather: blend the reveal back to the 4:3 edge colour so a residual\n"
+    " * half-pixel/phase step at the splice boundary is not visible. */\n"
+    "uniform float u_join_l, u_join_r, u_feather, u_join_texel;\n"
     PSX_SCANLINE_UNIFORMS
     /* Catmull-Rom bicubic via 9 bilinear taps. Sharper than plain bilinear at
      * the same smoothness, with mild overshoot that reads as edge definition.
@@ -1721,6 +1724,18 @@ static const char *PRESENT_FS =
     "      uv = clamp(uv, lo, hi);\n"
     "    }\n"
     "    c = texture(u_tex, uv);\n"
+    "  }\n"
+    "  if (u_feather > 0.0) {\n"
+    "    float dl = v_uv.x - u_join_l;\n"
+    "    if (dl >= 0.0 && dl < u_feather) {\n"
+    "      vec3 ed = texture(u_tex, vec2(u_join_l - 0.5*u_join_texel, v_uv.y)).rgb;\n"
+    "      c.rgb = mix(ed, c.rgb, dl / u_feather);\n"
+    "    }\n"
+    "    float dr = u_join_r - v_uv.x;\n"
+    "    if (dr >= 0.0 && dr < u_feather) {\n"
+    "      vec3 ed = texture(u_tex, vec2(u_join_r + 0.5*u_join_texel, v_uv.y)).rgb;\n"
+    "      c.rgb = mix(ed, c.rgb, dr / u_feather);\n"
+    "    }\n"
     "  }\n"
     /* MDEC decodes 4:2:0 video: one Cb/Cr pair per 2x2 pixels, upsampled by
      * replication, so saturated edges in a 24-bit movie frame show 2-pixel
@@ -5891,6 +5906,10 @@ static int s_fmv_filter_cfg = 0;          /* VIDEO_FMV_FILTER_NEAREST */
  * 24-bit (MDEC) scanout (main.cpp notes it before gl_renderer_present). */
 static int s_fmv_chroma = 0, s_present_d24 = 0;
 static GLint s_present_uChroma = -1;
+static GLint s_present_uJoinL = -1, s_present_uJoinR = -1;
+static GLint s_present_uFeather = -1, s_present_uJoinTexel = -1;
+/* Set by the wide present just before present_target_quad(); 0 = no-op. */
+static float s_join_l = 0.f, s_join_r = 0.f, s_join_feather = 0.f, s_join_texel = 0.f;
 static uint64_t s_fmv_chroma_frames = 0;
 void gl_renderer_set_fmv_chroma_smoothing(int on) {
     GL_RT_SYNC("fmv_chroma");
@@ -6668,6 +6687,10 @@ int gl_renderer_init_context(SDL_Window *win) {
                 p_glGetUniformLocation(s_present_prog, "u_gamma");
             s_present_uChroma =
                 p_glGetUniformLocation(s_present_prog, "u_chroma");
+            s_present_uJoinL = p_glGetUniformLocation(s_present_prog, "u_join_l");
+            s_present_uJoinR = p_glGetUniformLocation(s_present_prog, "u_join_r");
+            s_present_uFeather = p_glGetUniformLocation(s_present_prog, "u_feather");
+            s_present_uJoinTexel = p_glGetUniformLocation(s_present_prog, "u_join_texel");
             s_present_uScanline =
                 p_glGetUniformLocation(s_present_prog, "u_scanline");
             s_present_uScanStrength =
@@ -10205,6 +10228,12 @@ static void present_target_quad(GLuint tex, float tex_w, float tex_h,
     p_glUseProgram(s_present_prog);
     p_glUniform1i(s_present_uTex, 0);
     present_set_gamma(s_present_uGamma, apply_gamma);
+    if (s_present_uFeather >= 0) {
+        p_glUniform1f(s_present_uJoinL, s_join_l);
+        p_glUniform1f(s_present_uJoinR, s_join_r);
+        p_glUniform1f(s_present_uFeather, s_join_feather);
+        p_glUniform1f(s_present_uJoinTexel, s_join_texel);
+    }
     /* The rasterized path already renders at the internal scale, so it has no
      * low-res source to reconstruct — keep the plain sample, unless the
      * internal image is larger than the output: then resolve its area. */
@@ -10762,8 +10791,22 @@ static int present_wide_fbo_impl(int disp_x, int disp_y, int disp_h, int linear)
     /* The surface is allocated at its own scale (s_wide_as), the level. */
     const float wext = (wide_as > s_out_scale && s_out_scale >= 1)
                            ? (float)wide_as / (float)s_out_scale : 1.0f;
+    {
+        /* Feather the splice boundary in gameplay only: the intro keeps its
+         * clean black pillarbox. 3 native px, edge colour from the canonical
+         * column just inside each join. */
+        extern int gpu_ws_fm_renderer_recent(void);
+        const int ww = g_wide_w, off = g_wide_off, as = wide_as > 0 ? wide_as : s_out_scale;
+        if (gpu_ws_fm_renderer_recent() && off > 0 && ww > 2 * off) {
+            s_join_l = (float)off / (float)ww;
+            s_join_r = (float)(ww - off) / (float)ww;
+            s_join_feather = 3.0f / (float)ww;
+            s_join_texel = 1.0f / ((float)ww * (float)as);
+        }
+    }
     present_target_quad(tex, (float)g_wide_w * wext, (float)VRAM_H * wext,
                         0, disp_y, g_wide_w, disp_h, linear, lx, ly, lw, lh, 1, 1, s_out_scale);
+    s_join_feather = 0.f;
     postfx_note_source(fbo, tex, (float)g_wide_w * wext, (float)VRAM_H * wext,
                       0, disp_y, g_wide_w, disp_h);
     if (!s_hiw && wide_center_is_canonical() && g_wide_w > 2 * g_wide_off)
