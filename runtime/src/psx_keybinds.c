@@ -43,8 +43,8 @@
 /*
  * Every player slot uses the framework's historical hardcoded keyboard mapping
  * (pad_from_keyboard / pad_sticks_for in main.cpp):
- *   D-pad: Arrow keys      Start: Return     Select: Right Shift
- *   Cross: X   Circle: S   Square: Z   Triangle: A
+ *   D-pad: Arrow keys      Start: P        Select: Right Shift
+ *   Cross: X, Return   Circle: S   Square: Z   Triangle: A
  *   L1: Q  R1: W  L2: E  R2: R  L3: T  R3: Y
  *   Left analog stick: Arrow keys
  *   Right analog stick: unbound
@@ -58,7 +58,7 @@
     .l1 = SDL_SCANCODE_Q, .r1 = SDL_SCANCODE_W, \
     .l2 = SDL_SCANCODE_E, .r2 = SDL_SCANCODE_R, \
     .l3 = SDL_SCANCODE_T, .r3 = SDL_SCANCODE_Y, \
-    .start = SDL_SCANCODE_RETURN, .select = SDL_SCANCODE_RSHIFT, \
+    .start = SDL_SCANCODE_P, .select = SDL_SCANCODE_RSHIFT, \
     .ls_up = SDL_SCANCODE_UP, .ls_down = SDL_SCANCODE_DOWN, \
     .ls_left = SDL_SCANCODE_LEFT, .ls_right = SDL_SCANCODE_RIGHT, \
     .rs_up = SDL_SCANCODE_UNKNOWN, .rs_down = SDL_SCANCODE_UNKNOWN, \
@@ -79,8 +79,17 @@ static PsxKeyBinds       s_binds         = PSXKB_DEFAULTS;
 static const PsxKeyBinds s_default_binds = PSXKB_DEFAULTS;
 /* Alternate bindings: zero-initialised = SDL_SCANCODE_UNKNOWN = no alt bound.
  * Primary OR alt asserts the input; both persist to keybinds.ini as
- * "primary, alt" on one line. */
-static PsxKeyBinds       s_alt_binds;
+ * "primary, alt" on one line. Cross also answers to Return: Enter is the
+ * natural "confirm" key in menus (and the savestate menu), while Start lives
+ * on P so a single press never asserts two buttons. */
+#define PSXKB_ALT_DEFAULTS { \
+    .player = { \
+        { .cross = SDL_SCANCODE_RETURN }, { .cross = SDL_SCANCODE_RETURN }, \
+        { .cross = SDL_SCANCODE_RETURN }, { .cross = SDL_SCANCODE_RETURN }, \
+        { .cross = SDL_SCANCODE_RETURN }, \
+    }, \
+}
+static PsxKeyBinds       s_alt_binds = PSXKB_ALT_DEFAULTS;
 static PsxPlayerBinds s_session_binds[PSXKB_MAX_PLAYERS];
 static uint8_t s_session_active[PSXKB_MAX_PLAYERS];
 int psx_keybinds_set_session_player(int player, const PsxPlayerBinds *profile) {
