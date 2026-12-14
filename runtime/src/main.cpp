@@ -1131,6 +1131,11 @@ extern "C" void psx_frontend_on_savestate_loaded(void) {
      * tiles + force several swaps so the window actually updates. Safe no-op
      * when the GL pipeline was never brought up. */
     gl_renderer_invalidate_present();
+    /* A restore does not carry the host pad connection bit and the SIO resync
+     * resets the pad device: re-assert the configured players so the guest is
+     * not left polling a pad that answers 0xFF (dead input after every load). */
+    for (int s = 0; s < PSX_MAX_PLAYERS; s++)
+        sio_set_pad_connected(s, g_players[s].kind != 0 ? 1 : 0);
     post_load_probe_arm();
 }
 

@@ -841,15 +841,46 @@ static int sio_ack_visible_reads = 0;
 #define SIO_CTRL_SLOT        (1 << 13)
 
 void sio_resync_after_restore(void) {
-    /* Close any in-flight transaction for diagnostics, then perform the same
-     * bus reset a soft reset does. The guest re-issues its transfers after a
-     * restore; leaving a half-finished shift/ACK in the device is what wedged
-     * DW7's church save menu (card reads never completed, screen held). */
+    /* Close any in-flight transaction for diagnostics, then reset the bus.
+     * The guest re-issues its transfers after a restore; leaving a
+     * half-finished shift/ACK in the device is what wedged DW7's church save
+     * menu (card reads never completed, screen held). */
     if (sio_txn_open)
         txn_close(SIO_TXN_END_ABORT_RESET, (uint8_t)mc_state,
                   g_debug_current_func_addr);
+    /* The snapshot already carries the pad protocol state, and the pad
+     * identity/mode (device type, analog mode, sticks, connection) is live
+     * host state that the restore does not touch. A full sio_init() wiped
+     * both: the guest pad driver - whose RAM state says the pad is
+     * configured - then met a fresh, DISCONNECTED pad (it answers 0xFF), so
+     * input died after every state load. Keep the pad state across the
+     * reset; only the transient shift/ACK and card state machine are
+     * dropped. */
+    const uint8_t k_connected = pad_connected;
+    uint16_t k_buttons[PSX_MAX_PLAYERS];
+    uint8_t  k_analog[PSX_MAX_PLAYERS], k_device[PSX_MAX_PLAYERS];
+    uint8_t  k_in_config[PSX_MAX_PLAYERS], k_locked[PSX_MAX_PLAYERS];
+    uint8_t  k_supports[PSX_MAX_PLAYERS], k_stick[PSX_MAX_PLAYERS][4];
+    int8_t   k_type_req[PSX_MAX_PLAYERS];
+    memcpy(k_buttons, pad_buttons, sizeof k_buttons);
+    memcpy(k_analog, pad_analog, sizeof k_analog);
+    memcpy(k_device, pad_analog_device, sizeof k_device);
+    memcpy(k_in_config, pad_in_config, sizeof k_in_config);
+    memcpy(k_locked, analog_mode_locked, sizeof k_locked);
+    memcpy(k_supports, pad_supports_config, sizeof k_supports);
+    memcpy(k_stick, pad_stick, sizeof k_stick);
+    memcpy(k_type_req, pad_type_req, sizeof k_type_req);
     sio_init();
-    fprintf(stderr, "psxrecomp: sio resynced after restore\n");
+    pad_connected = k_connected;
+    memcpy(pad_buttons, k_buttons, sizeof k_buttons);
+    memcpy(pad_analog, k_analog, sizeof k_analog);
+    memcpy(pad_analog_device, k_device, sizeof k_device);
+    memcpy(pad_in_config, k_in_config, sizeof k_in_config);
+    memcpy(analog_mode_locked, k_locked, sizeof k_locked);
+    memcpy(pad_supports_config, k_supports, sizeof k_supports);
+    memcpy(pad_stick, k_stick, sizeof k_stick);
+    memcpy(pad_type_req, k_type_req, sizeof k_type_req);
+    fprintf(stderr, "psxrecomp: sio resynced after restore (pad state kept)\n");
 }
 
 void sio_init(void) {
