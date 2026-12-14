@@ -647,8 +647,11 @@ void gpu_ws_set_fm_renderers(const uint32_t *addrs, int count) {
     ws_fm_hit_frame = (uint32_t)-1000;
 }
 int gpu_ws_fm_renderer_recent(void) {
-    return ws_fm_renderer_count > 0 &&
-           (uint32_t)s_frame_count - ws_fm_hit_frame <= 30u;
+    /* Latched, not windowed: the renderer runs in bursts and a short window
+     * dropped the gate between them (the village lost its full mirror even
+     * though the renderer had just run). Once a listed renderer runs, the
+     * scene keeps the whole-image mirror until the next reset. */
+    return ws_fm_renderer_count > 0 && ws_fm_hit_frame != (uint32_t)-1000;
 }
 /* Forward: the GP0 draw-area base, defined with the GPU state below. Used by
  * psx_ws_note_gte_ra to remember where the 3D scene is being drawn. */
