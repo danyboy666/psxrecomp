@@ -1978,6 +1978,8 @@ GameConfig load_game_config(const fs::path& config_path_in) {
     bool ws_gte_game_mode = false;
     std::vector<uint32_t> ws_exterior_renderers;
     std::vector<uint32_t> ws_textured_edge_renderers;
+    std::vector<uint32_t> ws_nm_renderers;
+    std::vector<uint32_t> ws_fm_renderers;
     std::vector<uint32_t> ws_battle_renderers;
     bool ws_precise_nclip = false;
     uint32_t ws_gameplay_state_addr = 0;
@@ -2162,6 +2164,14 @@ GameConfig load_game_config(const fs::path& config_path_in) {
             for (const auto& a : toml::find<std::vector<std::string>>(ws, "textured_edge_renderers"))
                 ws_textured_edge_renderers.push_back(
                     parse_hex(a, "widescreen.textured_edge_renderers"));
+        if (ws.contains("nm_renderers"))
+            for (const auto& a : toml::find<std::vector<std::string>>(ws, "nm_renderers"))
+                ws_nm_renderers.push_back(
+                    parse_hex(a, "widescreen.nm_renderers"));
+        if (ws.contains("fm_renderers"))
+            for (const auto& a : toml::find<std::vector<std::string>>(ws, "fm_renderers"))
+                ws_fm_renderers.push_back(
+                    parse_hex(a, "widescreen.fm_renderers"));
         if (ws.contains("battle_renderers"))
             for (const auto& a : toml::find<std::vector<std::string>>(ws, "battle_renderers"))
                 ws_battle_renderers.push_back(
@@ -2873,6 +2883,8 @@ GameConfig load_game_config(const fs::path& config_path_in) {
         /*ws_exterior_renderers*/ ws_exterior_renderers,
         /*ws_textured_edge_renderers*/ ws_textured_edge_renderers,
         /*ws_battle_renderers*/ ws_battle_renderers,
+        /*ws_nm_renderers*/     ws_nm_renderers,
+        /*ws_fm_renderers*/     ws_fm_renderers,
         /*ws_precise_nclip*/      ws_precise_nclip,
         /*ws_gameplay_state_addr*/ ws_gameplay_state_addr,
         /*ws_gameplay_state_values*/ ws_gameplay_state_values,

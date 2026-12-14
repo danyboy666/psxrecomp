@@ -1346,6 +1346,12 @@ struct GameConfig {
     // [widescreen] textured_edge_renderers: restrict nw_textured_edges to
     // frames projected by these GTE renderer RAs. Empty = every 3D frame.
     std::vector<uint32_t> ws_textured_edge_renderers;
+    // [widescreen] nm_renderers: 3D renderer RAs that must NOT get the
+    // 2D-backdrop magnification (the overworld reads as fisheye).
+    std::vector<uint32_t> ws_nm_renderers;
+    // [widescreen] fm_renderers: renderer RAs whose frames present the whole
+    // wide image from the mirror (no centre splice).
+    std::vector<uint32_t> ws_fm_renderers;
     // [widescreen] battle_renderers: keep native-wide after these battle GTE
     // renderer RAs (post-battle EXP/result screen 4:3 pillars).
     std::vector<uint32_t> ws_battle_renderers;

@@ -619,6 +619,37 @@ static int ws_textured_edges_allowed(void) {
     if (ws_edge_renderer_count <= 0) return 1;
     return (uint32_t)s_frame_count - ws_edge_hit_frame <= 2u;
 }
+/* [widescreen] nm_renderers ("no magnification"): the 2D-backdrop x-stretch
+ * magnifies the sides by wide/native; on the overworld that reads as fisheye.
+ * Frames whose GTE RA is one of these keep the backdrop at 1:1. */
+static uint32_t ws_nm_renderers[WS_EXTERIOR_RENDERERS_MAX];
+static int      ws_nm_renderer_count = 0;
+static uint32_t ws_nm_hit_frame = (uint32_t)-1000;
+void gpu_ws_set_nm_renderers(const uint32_t *addrs, int count) {
+    if (count < 0) count = 0;
+    if (count > WS_EXTERIOR_RENDERERS_MAX) count = WS_EXTERIOR_RENDERERS_MAX;
+    ws_nm_renderer_count = count;
+    for (int i = 0; i < count; i++) ws_nm_renderers[i] = addrs[i] & 0x1FFFFFFFu;
+    ws_nm_hit_frame = (uint32_t)-1000;
+}
+
+/* [widescreen] fm_renderers: renderers whose frames present the WHOLE wide
+ * image from the mirror (no 4:3 centre splice). Only scenes listed here lose
+ * the splice; the intro/title keep it and stay pillarboxed. */
+static uint32_t ws_fm_renderers[WS_EXTERIOR_RENDERERS_MAX];
+static int      ws_fm_renderer_count = 0;
+static uint32_t ws_fm_hit_frame = (uint32_t)-1000;
+void gpu_ws_set_fm_renderers(const uint32_t *addrs, int count) {
+    if (count < 0) count = 0;
+    if (count > WS_EXTERIOR_RENDERERS_MAX) count = WS_EXTERIOR_RENDERERS_MAX;
+    ws_fm_renderer_count = count;
+    for (int i = 0; i < count; i++) ws_fm_renderers[i] = addrs[i] & 0x1FFFFFFFu;
+    ws_fm_hit_frame = (uint32_t)-1000;
+}
+int gpu_ws_fm_renderer_recent(void) {
+    return ws_fm_renderer_count > 0 &&
+           (uint32_t)s_frame_count - ws_fm_hit_frame <= 30u;
+}
 /* Forward: the GP0 draw-area base, defined with the GPU state below. Used by
  * psx_ws_note_gte_ra to remember where the 3D scene is being drawn. */
 static uint32_t draw_area_left, draw_area_top;
@@ -637,6 +668,10 @@ void psx_ws_note_gte_ra(uint32_t ra) {
         if ((ra & 0x1FFFFFFFu) == ws_battle_renderers[i]) { ws_battle_frame = f; break; }
     for (int i = 0; i < ws_edge_renderer_count; i++)
         if ((ra & 0x1FFFFFFFu) == ws_edge_renderers[i]) { ws_edge_hit_frame = f; break; }
+    for (int i = 0; i < ws_nm_renderer_count; i++)
+        if ((ra & 0x1FFFFFFFu) == ws_nm_renderers[i]) { ws_nm_hit_frame = f; break; }
+    for (int i = 0; i < ws_fm_renderer_count; i++)
+        if ((ra & 0x1FFFFFFFu) == ws_fm_renderers[i]) { ws_fm_hit_frame = f; break; }
     if (ws_ext_renderer_count <= 0) return;
     ws_ext_any_gte_frame = f;
     for (int i = 0; i < ws_ext_renderer_count; i++)
@@ -3064,7 +3099,12 @@ int psx_ws_prim_in_backdrop(void) {
         if (op >= 0x20u && op <= 0x3Fu && (op & 0x04u))
             return 2; /* GL gate: expand only vertices beyond canonical edges */
     }
-    if (ws_nw_phase_backdrop && !ws_bg_phase_over()) return 1;
+    /* The 2D-backdrop magnification (342/256 about the centre) reads as
+     * fisheye in the overworld; nm_renderers names the renderers that must
+     * not get it (the field/overworld one). Empty = magnify everywhere. */
+    if (ws_nw_phase_backdrop && !ws_bg_phase_over() &&
+        !(ws_nm_renderer_count > 0 &&
+          (uint32_t)s_frame_count - ws_nm_hit_frame <= 2u)) return 1;
     /* Real gate: stretch the 2D backdrop = sprite-tagged prims drawn in the
      * background phase (before the 3D world). Fills the native-wide void for both
      * the flower grid and the sky band; HUD/characters (tagged but post-3D) and the
@@ -3507,16 +3547,19 @@ static int ws_nw_backdrop = 0;
 void gpu_ws_set_nw_backdrop(int on) { ws_nw_backdrop = on ? 1 : 0; }
 static int ws_nw_flat_backdrop = 0;
 void gpu_ws_set_nw_flat_backdrop(int on) { ws_nw_flat_backdrop = on ? 1 : 0; }
-int gpu_ws_nw_flat_backdrop_enabled(void) {
-    if (!ws_nw_flat_backdrop) return 0;
-    /* The flat backdrop stretch fills the 16:9 margins with the authored sky.
-     * It must only run on gameplay exteriors: the intro/title also projects
-     * world-scale 3D, and stretching its flat background painted the title's
-     * blue into the side bars. A gameplay exterior is an exterior renderer hit
-     * that is NOT the world-map/edge-fill renderer (0x801331F0 draws the intro
-     * too). Interiors are already excluded by the backdrop address gate. */
+/* 1 on gameplay exteriors: an exterior renderer ran within 2 frames and the
+ * world-map/edge-fill renderer did not. The intro/title also projects
+ * world-scale 3D and even runs the world-map renderer, so a renderer hit alone
+ * cannot separate them; the intro phases measured so far never run an exterior
+ * renderer without the edge-fill one. Shared by the flat sky fill and the
+ * full-mirror switch so both are enabled on exactly the same frames. */
+int gpu_ws_gameplay_ext_active(void) {
     uint32_t f = (uint32_t)s_frame_count;
     return f - ws_ext_hit_frame <= 2u && f - ws_edge_hit_frame > 2u;
+}
+int gpu_ws_nw_flat_backdrop_enabled(void) {
+    if (!ws_nw_flat_backdrop) return 0;
+    return gpu_ws_gameplay_ext_active();
 }
 /* Live gameplay-world signal (false at boot, true in intro + gameplay). */
 int psx_ws_game_mode_live(void) { return ws_game_mode(); }

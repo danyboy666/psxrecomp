@@ -345,6 +345,9 @@ void gpu_ws_set_exterior_renderers(const uint32_t *addrs, int count);
 /* [widescreen] textured_edge_renderers: limit nw_textured_edges to frames
  * projected by these renderer RAs (empty = all). */
 void gpu_ws_set_textured_edge_renderers(const uint32_t *addrs, int count);
+void gpu_ws_set_nm_renderers(const uint32_t *addrs, int count);
+void gpu_ws_set_fm_renderers(const uint32_t *addrs, int count);
+int  gpu_ws_fm_renderer_recent(void);
 /* [widescreen] battle_renderers: keep native-wide for ~60s after these GTE
  * renderer RAs (post-battle EXP/result screen). */
 void gpu_ws_set_battle_renderers(const uint32_t *addrs, int count);
@@ -589,6 +592,7 @@ int gpu_ws_native_wide_projection_correction(uint64_t *vertices);
  * canonical 4:3 framebuffer. Intended for flat-colour sky/water backdrops. */
 void gpu_ws_set_nw_flat_backdrop(int on);
 int  gpu_ws_nw_flat_backdrop_enabled(void);
+int  gpu_ws_gameplay_ext_active(void);
 /* Stretch the title-opted textured pre-3D backdrop phase in the wide mirror. */
 void gpu_ws_set_nw_phase_backdrop(int on);
 

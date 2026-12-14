@@ -1819,7 +1819,6 @@ static const char *GEO_VS =
     "noperspective out vec2 v_npos;  /* native VRAM position (dithering) */\n"
     "flat out int v_dith;            /* this primitive is dither-eligible */\n"
     "void main(){\n"
-    "  v_npos = a_pos;\n"
     "  /* a_col.a carries the mask bit (0/1) and, for a PGXP 3D vertex, its\n"
     "   * GTE SZ: a = mask + 2*(sz + 65536*cp), cp = perspective colour. A\n"
     "   * negative a is a depth-clear vertex (beyond every SZ, inside the far plane). */\n"
@@ -1838,6 +1837,8 @@ static const char *GEO_VS =
     "    float l = u_xcenter - h, r = u_xcenter + h;\n"
     "    if (xb < l) xb = l + (xb-l)*s; else if (xb > r) xb = r + (xb-r)*s;\n"
     "  } else xb = (xb - u_xcenter)*u_xscale + u_xcenter;\n"
+    "  /* dither phase follows the FINAL screen x: the reveal must not shift it */\n"
+    "  v_npos = vec2(xb, a_pos.y);\n"
     "  gl_Position = vec4(((xb+u_shift+u_xoff)/u_xhalf - 1.0) * w, ((a_pos.y+u_shift)/256.0 - 1.0) * w, zn * w, w); }\n";
 static const char *GEO_FS =
     "#version 330\n"
@@ -1900,7 +1901,6 @@ static const char *TEX_VS =
     "noperspective out float v_b3d;   /* bloom source: 1 on a PGXP 3D vertex */\n"
     "noperspective out vec2 v_npos;  /* native VRAM position (dithering) */\n"
     "void main(){ v_uv = a_uv; v_uv_p = a_uv; v_col = a_col; v_col_p = a_col.rgb;\n"
-    "  v_npos = a_pos;\n"
     "  v_persp = (a_q > 0.0) ? 1 : 0;\n"
     "  v_tpage = ivec2(a_tpage + 0.5); v_clut = ivec2(a_clut + 0.5);\n"
     "  v_depth = int(a_depth + 0.5); v_raw = int(a_raw + 0.5);\n"
@@ -1930,6 +1930,7 @@ static const char *TEX_VS =
     "  float cp = pz >= 65536.0 ? 1.0 : 0.0, sz = pz - 65536.0 * cp, zn = 0.0;\n"
     "  if (sz > 0.5) { zn = 1.0 - 512.0 / (max(sz * (1.0 - u_zbias) - (u_zbias > 0.0 ? 48.0 : 0.0), 1.0) + 256.0); if (a_q <= 0.0 && cp > 0.5) w = sz / 1024.0; }\n"
     "  v_cp = int(cp); v_b3d = sz > 0.5 ? 1.0 : 0.0;\n"
+    "  v_npos = vec2(xb, a_pos.y);\n"
     "  vec2 ndc = vec2((xb+u_shift+u_xoff)/u_xhalf - 1.0, (a_pos.y+u_shift)/256.0 - 1.0);\n"
     "  gl_Position = vec4(ndc * w, zn * w, w); }\n";
 static const char *TEX_FS =
@@ -3432,12 +3433,12 @@ void gl_renderer_pgxp_render_stats(uint64_t *depth_tris, uint64_t *depth_clears,
 static int s_nw_full_mirror_cfg = 0;
 void gl_renderer_set_nw_full_mirror(int on) { s_nw_full_mirror_cfg = on ? 1 : 0; }
 static int frame_full_mirror(void) {
-    extern int psx_ws_gameplay_tagged(void);
+    extern int gpu_ws_fm_renderer_recent(void);
     static uint32_t f = 0xFFFFFFFFu;
     static int v = 0;
     if (f != (uint32_t)s_frame_count) {
         f = (uint32_t)s_frame_count;
-        v = s_nw_full_mirror_cfg && g_wide_w > 0 && psx_ws_gameplay_tagged();
+        v = s_nw_full_mirror_cfg && g_wide_w > 0 && gpu_ws_fm_renderer_recent();
     }
     return v;
 }
@@ -3525,6 +3526,8 @@ static void wide_clear_bd_scale(GLint uScale, GLint uCenter) {
  * flush_tex_batch never re-enters those helpers. */
 #define TEXBATCH_MAXV 8190                 /* multiple of 3; ~2730 tris */
 static float s_tb[TEXBATCH_MAXV * TEXV];
+/* [widescreen] mirror-only UVs (gradient continuation, see above). */
+static float s_tb_uvfix[TEXBATCH_MAXV * 2];
 static int   s_tb_n = 0;                    /* verts queued */
 static int   s_tb_semi = -2;
 static int   s_tb_depth = 0;                /* PGXP depth mode (batch key) */
@@ -4213,6 +4216,19 @@ static void flush_tex_batch_impl(void) {
         gl_perf_mirror_begin();
         wide_target_begin(dx, s_tex_uXoff, s_tex_uXhalf);
         wide_set_bd_scale(s_tex_uXscale, s_tex_uXcenter);
+        if (s_tb_gate != 0) {
+            /* Canonical pass above keeps the true UVs; the reveal is drawn
+             * with the gradient-continued ones (no magnification). */
+            static float ttmp[TEXBATCH_MAXV * TEXV];
+            memcpy(ttmp, s_tb, (size_t)nverts * TEXV * sizeof(float));
+            for (int i = 0; i < nverts; i++) {
+                ttmp[i * TEXV + 2] = s_tb_uvfix[i * 2 + 0];
+                ttmp[i * TEXV + 3] = s_tb_uvfix[i * 2 + 1];
+            }
+            p_glBufferData(PSXGL_ARRAY_BUFFER,
+                           (ptrdiff_t)(nverts * TEXV * sizeof(float)),
+                           ttmp, PSXGL_STREAM_DRAW);
+        }
         depth_apply_ex(dmode, 1);
         if (s_ws_ablate != 2) tex_batch_draw_passes(nverts, semi);
         depth_restore_ex(dmode, 1, nverts);
@@ -4232,6 +4248,9 @@ static void flush_tex_batch_impl(void) {
 /* The batch, then room for its windowed lines' GL_LINES vertices (s_fbl),
  * which flush_flat_batch uploads right after it. */
 static float s_fb[(FLATBATCH_MAXV + 2 * FLATBATCH_MAXL) * 6];
+/* [widescreen] mirror-only colours (see wide_bd_extrapolate_colours): the
+ * canonical pass keeps s_fb's own colours; the wide mirror re-uploads these. */
+static float s_fb_cfix[FLATBATCH_MAXV * 3];
 static int   s_fb_n = 0;
 static int   s_fb_semi = -2;
 static int   s_fb_depth = 0;                /* PGXP depth mode (batch key) */
@@ -4346,6 +4365,20 @@ static void flush_flat_batch_impl(void) {
         gl_perf_mirror_begin();
         wide_target_begin(dx, s_geo_uXoff, s_geo_uXhalf);
         wide_set_bd_scale(s_geo_uXscale, s_geo_uXcenter);
+        if (s_fb_gate == 1 && fmode == GL_TRIANGLES) {
+            /* The canonical pass above keeps the true colours; the reveal is
+             * drawn from the gradient-continued ones (no magnification). */
+            static float tmp[(FLATBATCH_MAXV + 2 * FLATBATCH_MAXL) * 6];
+            memcpy(tmp, s_fb, (size_t)(nverts + 2 * nl) * 6 * sizeof(float));
+            for (int i = 0; i < nverts; i++) {
+                tmp[i * 6 + 2] = s_fb_cfix[i * 3 + 0];
+                tmp[i * 6 + 3] = s_fb_cfix[i * 3 + 1];
+                tmp[i * 6 + 4] = s_fb_cfix[i * 3 + 2];
+            }
+            p_glBufferData(PSXGL_ARRAY_BUFFER,
+                           (ptrdiff_t)((nverts + 2 * nl) * 6 * sizeof(float)),
+                           tmp, PSXGL_STREAM_DRAW);
+        }
         depth_apply_ex(dmode, 0);
         if (s_ws_ablate != 2) BCLS_DRAW(semi, dmode, mask, s_mask_check, b3d, glDrawArrays(fmode, 0, nverts));
         depth_restore_ex(dmode, 0, nverts);
@@ -4576,6 +4609,75 @@ static void seam_sz(const float B[3][3], float z[3]) {
     for (int k = 0; k < 3; k++) z[k] = o[k];
 }
 
+/* [widescreen] Continue an interpolated attribute across the warped backdrop
+ * span at its ORIGINAL slope (see wide_bd_extrapolate_colours). a is n
+ * vertices of `stride` floats; gate selects the warp (1 = magnify about the
+ * centre, 2 = expand beyond the canonical edges). */
+static void wide_bd_extrapolate_attr(const int *xs, const int *ys, float *a,
+                                     int n, int stride, int gate) {
+    int native_w = g_wide_w - 2 * g_wide_off;
+    if (native_w <= 0 || n < 2 || n > 4 || stride < 1 || stride > 3) return;
+    const float S = (float)g_wide_w / (float)native_w;
+    const float l = (float)g_wide_cur_base, r = l + (float)native_w;
+    const float C = l + (float)native_w * 0.5f;
+    float out[4 * 3];
+    for (int i = 0; i < n; i++) {
+        const float xi = (float)xs[i];
+        float xp;
+        if (gate == 2) xp = xi < l ? l + (xi - l) * S : xi > r ? r + (xi - r) * S : xi;
+        else           xp = (xi - C) * S + C;
+        int j = -1, best = 0x7FFFFFFF;
+        for (int k = 0; k < n; k++) {
+            if (k == i || xs[k] == xs[i]) continue;
+            int score = abs(xs[k] - xs[i]) + 4 * abs(ys[k] - ys[i]);
+            if (score < best) { best = score; j = k; }
+        }
+        const float t = j < 0 ? 0.0f : (xp - xi) / (float)(xs[j] - xs[i]);
+        for (int c = 0; c < stride; c++) {
+            const float av = a[i * stride + c];
+            out[i * stride + c] = j < 0 ? av : av + t * (a[j * stride + c] - av);
+        }
+    }
+    for (int i = 0; i < n * stride; i++) a[i] = out[i];
+}
+
+/* [widescreen] Margin colour continuation for the flat-backdrop stretch.
+ * The wide pass warps flat backdrop X about the screen centre by
+ * g_wide_w/native_w so the 4:3 art reaches the reveal. Warping the GEOMETRY is
+ * right, but interpolating the ORIGINAL vertex colours over the widened span
+ * magnifies the gradient - the "fisheye" seen in the overworld. Re-evaluate
+ * each vertex colour at its WARPED position along the primitive's own colour
+ * line instead: the reveal then continues the gradient at its original slope
+ * (and the join matches the canonical edge exactly). */
+static void wide_bd_extrapolate_colours(const int *xs, const int *ys,
+                                        uint16_t *cs, int n) {
+    int native_w = g_wide_w - 2 * g_wide_off;
+    if (native_w <= 0 || n < 2 || n > 4) return;
+    const float S = (float)g_wide_w / (float)native_w;
+    const float C = (float)g_wide_cur_base + (float)native_w * 0.5f;
+    uint16_t out[4];
+    for (int i = 0; i < n; i++) {
+        float xp = ((float)xs[i] - C) * S + C;
+        int j = -1, best = 0x7FFFFFFF;
+        for (int k = 0; k < n; k++) {
+            if (k == i || xs[k] == xs[i]) continue;
+            int score = abs(xs[k] - xs[i]) + 4 * abs(ys[k] - ys[i]);
+            if (score < best) { best = score; j = k; }
+        }
+        if (j < 0) { out[i] = cs[i]; continue; }
+        const float t = (xp - (float)xs[i]) / (float)(xs[j] - xs[i]);
+        int ch[3];
+        for (int c = 0; c < 3; c++) {
+            const int a = (cs[i] >> (5 * c)) & 0x1F, b = (cs[j] >> (5 * c)) & 0x1F;
+            float v = (float)a + t * (float)(b - a);
+            int q = (int)(v + (v >= 0.f ? 0.5f : -0.5f));
+            ch[c] = q < 0 ? 0 : q > 31 ? 31 : q;
+        }
+        out[i] = (uint16_t)(ch[0] | (ch[1] << 5) | (ch[2] << 10));
+    }
+    for (int i = 0; i < n; i++) cs[i] = out[i];
+}
+
 static void gpu_geometry(GLenum mode, const int *xs, const int *ys,
                          const uint16_t *cs, int n, int semi) {
     flush_tex_batch();   /* flat prim: drain textured draws first (order + program) */
@@ -4738,6 +4840,12 @@ static void gpu_geometry(GLenum mode, const int *xs, const int *ys,
     }
 
     int gate = bd_prim_gate(xs, n, 0);
+    uint16_t cfix[4];
+    const int fix_wide = (gate == 1 && n <= 4);
+    if (fix_wide) {
+        for (int i = 0; i < n; i++) cfix[i] = cs[i];
+        wide_bd_extrapolate_colours(xs, ys, cfix, n);
+    }
     const int dmode = n == 3 ? pgxp_tri_depth_mode(semi) : 0;
     if (dmode) depth_before_tri();
     /* Bloom on: 3D sources and the rest never share a batch (BCLS_DRAW). */
@@ -4765,6 +4873,10 @@ static void gpu_geometry(GLenum mode, const int *xs, const int *ys,
         v[3] = (((cs[i] >> 5) & 0x1F) << 3) / 255.0f;
         v[4] = (((cs[i] >> 10) & 0x1F) << 3) / 255.0f;
         v[5] = mask_a;
+        const uint16_t cc = fix_wide ? cfix[i] : cs[i];
+        s_fb_cfix[s_fb_n * 3 + 0] = ((cc & 0x1F) << 3) / 255.0f;
+        s_fb_cfix[s_fb_n * 3 + 1] = (((cc >> 5) & 0x1F) << 3) / 255.0f;
+        s_fb_cfix[s_fb_n * 3 + 2] = (((cc >> 10) & 0x1F) << 3) / 255.0f;
         s_fb_n++;
     }
     if (n == 3 && pgxp_tri_is_3d()) {
@@ -4925,6 +5037,16 @@ static void gpu_textured_triangle(const int *xs, const int *ys,
         /* The prim's window, exact as a float (20 bits). */
         float twin = (float)(twx | (twy << 5) | (tox << 10) | (toy << 15));
         float *vp = &s_tb[s_tb_n * TEXV];
+        float uvfx[6];
+        for (int i = 0; i < 3; i++) {
+            uvfx[i * 2 + 0] = s_projected_uv_valid ? s_projected_u[i] : (float)us[i];
+            uvfx[i * 2 + 1] = s_projected_uv_valid ? s_projected_v[i] : (float)vs[i];
+        }
+        if (gate != 0) wide_bd_extrapolate_attr(xs, ys, uvfx, 3, 2, gate);
+        for (int i = 0; i < 3; i++) {
+            s_tb_uvfix[(s_tb_n + i) * 2 + 0] = uvfx[i * 2 + 0];
+            s_tb_uvfix[(s_tb_n + i) * 2 + 1] = uvfx[i * 2 + 1];
+        }
         for (int i = 0; i < 3; i++, vp += TEXV) {
             vp[0] = s_pc_valid ? s_pc_x[i] : (float)xs[i];
             vp[1] = s_pc_valid ? s_pc_y[i] : (float)ys[i];
