@@ -43,7 +43,7 @@
 /*
  * Every player slot uses the framework's historical hardcoded keyboard mapping
  * (pad_from_keyboard / pad_sticks_for in main.cpp):
- *   D-pad: Arrow keys      Start: P        Select: Right Shift
+ *   D-pad: Arrow keys      Start: Return   Select: Right Shift
  *   Cross: X, Return   Circle: S   Square: Z   Triangle: A
  *   L1: Q  R1: W  L2: E  R2: R  L3: T  R3: Y
  *   Left analog stick: Arrow keys
@@ -58,7 +58,7 @@
     .l1 = SDL_SCANCODE_Q, .r1 = SDL_SCANCODE_W, \
     .l2 = SDL_SCANCODE_E, .r2 = SDL_SCANCODE_R, \
     .l3 = SDL_SCANCODE_T, .r3 = SDL_SCANCODE_Y, \
-    .start = SDL_SCANCODE_P, .select = SDL_SCANCODE_RSHIFT, \
+    .start = SDL_SCANCODE_RETURN, .select = SDL_SCANCODE_RSHIFT, \
     .ls_up = SDL_SCANCODE_UP, .ls_down = SDL_SCANCODE_DOWN, \
     .ls_left = SDL_SCANCODE_LEFT, .ls_right = SDL_SCANCODE_RIGHT, \
     .rs_up = SDL_SCANCODE_UNKNOWN, .rs_down = SDL_SCANCODE_UNKNOWN, \
