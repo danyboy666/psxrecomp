@@ -348,6 +348,9 @@ void gpu_ws_set_textured_edge_renderers(const uint32_t *addrs, int count);
 void gpu_ws_set_nm_renderers(const uint32_t *addrs, int count);
 void gpu_ws_set_fm_renderers(const uint32_t *addrs, int count);
 int  gpu_ws_fm_renderer_recent(void);
+int  gpu_ws_gameplay_ext_active(void);
+int  gpu_ws_fm_renderer_now(void);
+int  gpu_ws_fm_only_recent(void);
 /* [widescreen] battle_renderers: keep native-wide for ~60s after these GTE
  * renderer RAs (post-battle EXP/result screen). */
 void gpu_ws_set_battle_renderers(const uint32_t *addrs, int count);

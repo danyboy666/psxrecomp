@@ -1653,6 +1653,7 @@ static const char *PRESENT_FS =
     "/* Join feather: blend the reveal back to the 4:3 edge colour so a residual\n"
     " * half-pixel/phase step at the splice boundary is not visible. */\n"
     "uniform float u_join_l, u_join_r, u_feather, u_join_texel;\n"
+    "uniform int u_margin_mirror; /* gameplay: colour-match reveal margins to the 4:3 edge */\n"
     PSX_SCANLINE_UNIFORMS
     /* Catmull-Rom bicubic via 9 bilinear taps. Sharper than plain bilinear at
      * the same smoothness, with mild overshoot that reads as edge definition.
@@ -1707,6 +1708,7 @@ static const char *PRESENT_FS =
     "}\n"
     "void main(){\n"
     "  vec2 uv = v_uv;\n"
+
     "  vec4 c;\n"
     "  if (u_sharp == 2) { c = bicubic(uv); }\n"
     "  else if (u_sharp == 3) { c = area_resolve(uv); }\n"
@@ -1727,14 +1729,34 @@ static const char *PRESENT_FS =
     "  }\n"
     "  if (u_feather > 0.0) {\n"
     "    float dl = v_uv.x - u_join_l;\n"
+    "    vec3 edl = texture(u_tex, vec2(u_join_l + 0.5*u_join_texel, v_uv.y)).rgb;\n"
     "    if (dl >= 0.0 && dl < u_feather) {\n"
-    "      vec3 ed = texture(u_tex, vec2(u_join_l - 0.5*u_join_texel, v_uv.y)).rgb;\n"
-    "      c.rgb = mix(ed, c.rgb, dl / u_feather);\n"
+    "      c.rgb = mix(edl, c.rgb, dl / u_feather);\n"
+    "    } else if (dl < 0.0 && -dl < u_feather) {\n"
+    "      c.rgb = mix(edl, c.rgb, -dl / u_feather);\n"
     "    }\n"
     "    float dr = u_join_r - v_uv.x;\n"
+    "    vec3 edr = texture(u_tex, vec2(u_join_r - 0.5*u_join_texel, v_uv.y)).rgb;\n"
     "    if (dr >= 0.0 && dr < u_feather) {\n"
-    "      vec3 ed = texture(u_tex, vec2(u_join_r + 0.5*u_join_texel, v_uv.y)).rgb;\n"
-    "      c.rgb = mix(ed, c.rgb, dr / u_feather);\n"
+    "      c.rgb = mix(edr, c.rgb, dr / u_feather);\n"
+    "    } else if (dr < 0.0 && -dr < u_feather) {\n"
+    "      c.rgb = mix(edr, c.rgb, -dr / u_feather);\n"
+    "    }\n"
+    "  }\n"
+    "  if (u_margin_mirror != 0) {\n"
+    "    float wm = u_join_l;\n"
+    "    if (v_uv.x < u_join_l) {\n"
+    "      vec3 ed = texture(u_tex, vec2(u_join_l + 0.5*u_join_texel, v_uv.y)).rgb;\n"
+    "      vec3 em = texture(u_tex, vec2(u_join_l - 0.5*u_join_texel, v_uv.y)).rgb;\n"
+    "      float d = clamp((u_join_l - v_uv.x) / wm, 0.0, 1.0);\n"
+    "      float w = 1.0 - d; w = w*w*(3.0-2.0*w);\n"
+    "      c.rgb = clamp(c.rgb + (ed - em) * w, 0.0, 1.0);\n"
+    "    } else if (v_uv.x > u_join_r) {\n"
+    "      vec3 ed = texture(u_tex, vec2(u_join_r - 0.5*u_join_texel, v_uv.y)).rgb;\n"
+    "      vec3 em = texture(u_tex, vec2(u_join_r + 0.5*u_join_texel, v_uv.y)).rgb;\n"
+    "      float d = clamp((v_uv.x - u_join_r) / wm, 0.0, 1.0);\n"
+    "      float w = 1.0 - d; w = w*w*(3.0-2.0*w);\n"
+    "      c.rgb = clamp(c.rgb + (ed - em) * w, 0.0, 1.0);\n"
     "    }\n"
     "  }\n"
     /* MDEC decodes 4:2:0 video: one Cb/Cr pair per 2x2 pixels, upsampled by
@@ -5907,9 +5929,10 @@ static int s_fmv_filter_cfg = 0;          /* VIDEO_FMV_FILTER_NEAREST */
 static int s_fmv_chroma = 0, s_present_d24 = 0;
 static GLint s_present_uChroma = -1;
 static GLint s_present_uJoinL = -1, s_present_uJoinR = -1;
-static GLint s_present_uFeather = -1, s_present_uJoinTexel = -1;
+static GLint s_present_uFeather = -1, s_present_uJoinTexel = -1, s_present_uMarginMirror = -1;
 /* Set by the wide present just before present_target_quad(); 0 = no-op. */
 static float s_join_l = 0.f, s_join_r = 0.f, s_join_feather = 0.f, s_join_texel = 0.f;
+static float s_margin_mirror = 0.f;   /* 1 = present colour-matches margins to the canonical edge */
 static uint64_t s_fmv_chroma_frames = 0;
 void gl_renderer_set_fmv_chroma_smoothing(int on) {
     GL_RT_SYNC("fmv_chroma");
@@ -6691,6 +6714,7 @@ int gl_renderer_init_context(SDL_Window *win) {
             s_present_uJoinR = p_glGetUniformLocation(s_present_prog, "u_join_r");
             s_present_uFeather = p_glGetUniformLocation(s_present_prog, "u_feather");
             s_present_uJoinTexel = p_glGetUniformLocation(s_present_prog, "u_join_texel");
+            s_present_uMarginMirror = p_glGetUniformLocation(s_present_prog, "u_margin_mirror");
             s_present_uScanline =
                 p_glGetUniformLocation(s_present_prog, "u_scanline");
             s_present_uScanStrength =
@@ -10234,6 +10258,8 @@ static void present_target_quad(GLuint tex, float tex_w, float tex_h,
         p_glUniform1f(s_present_uFeather, s_join_feather);
         p_glUniform1f(s_present_uJoinTexel, s_join_texel);
     }
+    if (s_present_uMarginMirror >= 0)
+        p_glUniform1i(s_present_uMarginMirror, s_margin_mirror > 0.5f ? 1 : 0);
     /* The rasterized path already renders at the internal scale, so it has no
      * low-res source to reconstruct — keep the plain sample, unless the
      * internal image is larger than the output: then resolve its area. */
@@ -10676,6 +10702,36 @@ static void margin_snapshot_save(GLuint src_fbo, int srcS) {
     s_msnap_valid = 1;
 }
 
+/* Splice join edge clamp: clone the canonical edge column into the first few
+ * margin texels of each join, so the boundary is continuous no matter what the
+ * mirror left there (measured: the mirror's boundary texel differs from the
+ * canonical edge by up to a full colour step, reading as a vertical line
+ * through sky and mountains). The present feather blends the mirror content
+ * back in over the same band, so the clamp itself is hidden beyond it.
+ * Gameplay frames only (same gate as the feather); live toggle join_clamp. */
+int g_join_clamp = 0;
+int g_margin_mirror = 1;
+static void wide_clamp_join_edges(GLuint wide_fbo, int base_x, int S) {
+    if (!p_glBlitFramebuffer || g_wide_w <= 0 || g_wide_off <= 0 || S <= 0) return;
+    const int native_w = g_wide_w - 2 * g_wide_off;
+    if (native_w <= 0) return;
+    const int k = 3;   /* native px; matches the present feather */
+    const int kl = g_wide_off < k ? g_wide_off : k;
+    p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, s_hr_fbo);
+    p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, wide_fbo);
+    glDisable(GL_SCISSOR_TEST);
+    p_glBlitFramebuffer(base_x * S, 0, (base_x + 1) * S, VRAM_H * S,
+                        (g_wide_off - kl) * S, 0, g_wide_off * S, VRAM_H * S,
+                        GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    p_glBlitFramebuffer((base_x + native_w - 1) * S, 0,
+                        (base_x + native_w) * S, VRAM_H * S,
+                        (g_wide_off + native_w) * S, 0,
+                        (g_wide_off + native_w + kl) * S, VRAM_H * S,
+                        GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, 0);
+    p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, 0);
+}
+
 static int present_wide_fbo_impl(int disp_x, int disp_y, int disp_h, int linear) {
     if (rth_record_mode()) {
         /* The caller falls back to the CPU path on 0: answer from the mirror. */
@@ -10766,6 +10822,9 @@ static int present_wide_fbo_impl(int disp_x, int disp_y, int disp_h, int linear)
             letterbox_rect(ww, wh, &lx, &ly, &lw, &lh);
     }
     wide_blit_center(fbo, disp_x, disp_y, disp_h);   /* fast-path: authoritative centre */
+    /* Join edge clamp, gameplay frames only (gated like the feather below). */
+    if (g_join_clamp && wide_center_is_canonical() && gpu_ws_fm_renderer_recent())
+        wide_clamp_join_edges(fbo, disp_x, s_out_scale);
 
     p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, 0);
     glDisable(GL_SCISSOR_TEST);
@@ -10797,16 +10856,27 @@ static int present_wide_fbo_impl(int disp_x, int disp_y, int disp_h, int linear)
          * column just inside each join. */
         extern int gpu_ws_fm_renderer_recent(void);
         const int ww = g_wide_w, off = g_wide_off, as = wide_as > 0 ? wide_as : s_out_scale;
-        if (gpu_ws_fm_renderer_recent() && off > 0 && ww > 2 * off) {
+        s_margin_mirror = 0.f;
+        if (off > 0 && ww > 2 * off) {
             s_join_l = (float)off / (float)ww;
             s_join_r = (float)(ww - off) / (float)ww;
-            s_join_feather = 3.0f / (float)ww;
+            s_join_feather = 0.0f;
             s_join_texel = 1.0f / ((float)ww * (float)as);
+            /* Gameplay frames only (every GTE renderer of the frame is in
+             * fm_renderers): colour-match the margins to the canonical edge
+             * with a blur-style edge delta fading across the margin. The
+             * join is continuous and the side tones match the 4:3 edge.
+             * Interiors (church 0x80054798), intro/title/menu keep their
+             * plain margins. */
+            if (g_margin_mirror && gpu_ws_fm_only_recent() &&
+                wide_center_is_canonical())
+                s_margin_mirror = 1.f;
         }
     }
     present_target_quad(tex, (float)g_wide_w * wext, (float)VRAM_H * wext,
                         0, disp_y, g_wide_w, disp_h, linear, lx, ly, lw, lh, 1, 1, s_out_scale);
     s_join_feather = 0.f;
+    s_margin_mirror = 0.f;
     postfx_note_source(fbo, tex, (float)g_wide_w * wext, (float)VRAM_H * wext,
                       0, disp_y, g_wide_w, disp_h);
     if (!s_hiw && wide_center_is_canonical() && g_wide_w > 2 * g_wide_off)

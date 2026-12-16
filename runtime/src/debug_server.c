@@ -9212,6 +9212,26 @@ static void handle_gl_wide_fast(int id, const char *json)
     send_fmt("{\"id\":%d,\"ok\":true,\"on\":%d}", id, gl_renderer_get_wide_fast());
 }
 
+/* join_clamp on=<0|1>: legacy live toggle (default 0/off). */
+extern int g_join_clamp;
+static void handle_join_clamp(int id, const char *json)
+{
+    int on = json_get_int(json, "on", -1);
+    if (on >= 0) g_join_clamp = on ? 1 : 0;
+    send_fmt("{\"id\":%d,\"ok\":true,\"on\":%d}", id, g_join_clamp);
+}
+
+/* margin_mirror on=<0|1>: live-toggle the gameplay margin edge-colour
+ * correction (GL, default 1 = on; margins stay scene-shaped, only colour
+ * at the join is matched to the canonical edge). */
+extern int g_margin_mirror;
+static void handle_margin_mirror(int id, const char *json)
+{
+    int on = json_get_int(json, "on", -1);
+    if (on >= 0) g_margin_mirror = on ? 1 : 0;
+    send_fmt("{\"id\":%d,\"ok\":true,\"on\":%d}", id, g_margin_mirror);
+}
+
 /* gl_texwin_batch on=<0|1>: [video] texture_window_batching, live. 1 = textured
  * prims with different GP0(E2h) texture windows share a batch; 0 = a window
  * change ends the batch. The image is the same; for A/B of batch counts
@@ -16105,6 +16125,8 @@ static const CmdEntry s_commands[] = {
     { "render_pass_dump",  handle_render_pass_dump },
     { "render_pass_refuse", handle_render_pass_refuse },
     { "gl_wide_fast",      handle_gl_wide_fast },
+    { "join_clamp",        handle_join_clamp },
+    { "margin_mirror",     handle_margin_mirror },
     { "gl_texwin_batch",   handle_gl_texwin_batch },
     { "synth_recurse",     handle_synth_recurse },
     { "gl_fbo_peek",       handle_gl_fbo_peek },

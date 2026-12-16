@@ -639,12 +639,32 @@ void gpu_ws_set_nm_renderers(const uint32_t *addrs, int count) {
 static uint32_t ws_fm_renderers[WS_EXTERIOR_RENDERERS_MAX];
 static int      ws_fm_renderer_count = 0;
 static uint32_t ws_fm_hit_frame = (uint32_t)-1000;
+/* Per-frame "all GTE renderers this frame are fm-listed" (at least one):
+ * frame-accurate exterior classification. Interiors such as the church run
+ * renderer 0x80054798 alongside occasional listed code, so a simple "a listed
+ * renderer ran recently" test wrongly matches them; requiring every renderer
+ * seen in the frame to be listed excludes them permanently. */
+static uint32_t ws_fm_only_frame = (uint32_t)-1000;
+static uint32_t ws_fm_scan_frame = (uint32_t)-1;
+static int      ws_fm_scan_seen = 0, ws_fm_scan_all = 1;
 void gpu_ws_set_fm_renderers(const uint32_t *addrs, int count) {
     if (count < 0) count = 0;
     if (count > WS_EXTERIOR_RENDERERS_MAX) count = WS_EXTERIOR_RENDERERS_MAX;
     ws_fm_renderer_count = count;
     for (int i = 0; i < count; i++) ws_fm_renderers[i] = addrs[i] & 0x1FFFFFFFu;
     ws_fm_hit_frame = (uint32_t)-1000;
+}
+/* Non-latched: a listed fm renderer ran in the last 2 frames. Used where a
+ * frame-accurate answer is required (margin mirror): the latched variant stays
+ * true forever once town has run and wrongly applied town treatment inside
+ * interiors such as the church (renderer 0x80054798). */
+int gpu_ws_fm_renderer_now(void) {
+    return ws_fm_renderer_count > 0 &&
+           (uint32_t)s_frame_count - ws_fm_hit_frame <= 2u;
+}
+int gpu_ws_fm_only_recent(void) {
+    return ws_fm_renderer_count > 0 &&
+           (uint32_t)s_frame_count - ws_fm_only_frame <= 2u;
 }
 int gpu_ws_fm_renderer_recent(void) {
     /* Latched, not windowed: the renderer runs in bursts and a short window
@@ -673,8 +693,20 @@ void psx_ws_note_gte_ra(uint32_t ra) {
         if ((ra & 0x1FFFFFFFu) == ws_edge_renderers[i]) { ws_edge_hit_frame = f; break; }
     for (int i = 0; i < ws_nm_renderer_count; i++)
         if ((ra & 0x1FFFFFFFu) == ws_nm_renderers[i]) { ws_nm_hit_frame = f; break; }
-    for (int i = 0; i < ws_fm_renderer_count; i++)
-        if ((ra & 0x1FFFFFFFu) == ws_fm_renderers[i]) { ws_fm_hit_frame = f; break; }
+    {
+        int hit = 0;
+        for (int i = 0; i < ws_fm_renderer_count; i++)
+            if ((ra & 0x1FFFFFFFu) == ws_fm_renderers[i]) {
+                ws_fm_hit_frame = f; hit = 1; break;
+            }
+        if (ws_fm_scan_frame != f) {
+            ws_fm_scan_frame = f;
+            ws_fm_scan_seen = 0;
+            ws_fm_scan_all = 1;
+        }
+        if (hit) ws_fm_scan_seen = 1; else ws_fm_scan_all = 0;
+        if (ws_fm_scan_seen && ws_fm_scan_all) ws_fm_only_frame = f;
+    }
     if (ws_ext_renderer_count <= 0) return;
     ws_ext_any_gte_frame = f;
     for (int i = 0; i < ws_ext_renderer_count; i++)
