@@ -9228,8 +9228,10 @@ extern int g_margin_mirror;
 static void handle_margin_mirror(int id, const char *json)
 {
     int on = json_get_int(json, "on", -1);
-    if (on >= 0) g_margin_mirror = on ? 1 : 0;
-    send_fmt("{\"id\":%d,\"ok\":true,\"on\":%d}", id, g_margin_mirror);
+    if (on < 0) on = json_get_int(json, "mode", -1);
+    if (on >= 0) g_margin_mirror = on;
+    send_fmt("{\"id\":%d,\"ok\":true,\"on\":%d,\"mode\":%d}", id,
+             g_margin_mirror ? 1 : 0, g_margin_mirror);
 }
 
 /* gl_texwin_batch on=<0|1>: [video] texture_window_batching, live. 1 = textured

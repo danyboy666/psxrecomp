@@ -1708,6 +1708,15 @@ static const char *PRESENT_FS =
     "}\n"
     "void main(){\n"
     "  vec2 uv = v_uv;\n"
+    "  if (u_margin_mirror == 1) {\n"
+    "    /* Edge-column continuation: extend the 4:3 edge colour outward per row. */\n"
+    "    if (uv.x < u_join_l) uv.x = u_join_l + 0.5*u_join_texel;\n"
+    "    else if (uv.x > u_join_r) uv.x = u_join_r - 0.5*u_join_texel;\n"
+    "  } else if (u_margin_mirror == 2) {\n"
+    "    if (uv.x < u_join_l) uv.x = u_join_l + (u_join_l - uv.x);\n"
+    "    else if (uv.x > u_join_r) uv.x = u_join_r - (uv.x - u_join_r);\n"
+    "    uv.x = clamp(uv.x, u_join_l + 0.5*u_join_texel, u_join_r - 0.5*u_join_texel);\n"
+    "  }\n"
 
     "  vec4 c;\n"
     "  if (u_sharp == 2) { c = bicubic(uv); }\n"
@@ -1743,7 +1752,7 @@ static const char *PRESENT_FS =
     "      c.rgb = mix(edr, c.rgb, -dr / u_feather);\n"
     "    }\n"
     "  }\n"
-    "  if (u_margin_mirror != 0) {\n"
+    "  if (u_margin_mirror == 3) {\n"
     "    float wm = u_join_l;\n"
     "    if (v_uv.x < u_join_l) {\n"
     "      vec3 ed = texture(u_tex, vec2(u_join_l + 0.5*u_join_texel, v_uv.y)).rgb;\n"
@@ -10259,7 +10268,7 @@ static void present_target_quad(GLuint tex, float tex_w, float tex_h,
         p_glUniform1f(s_present_uJoinTexel, s_join_texel);
     }
     if (s_present_uMarginMirror >= 0)
-        p_glUniform1i(s_present_uMarginMirror, s_margin_mirror > 0.5f ? 1 : 0);
+        p_glUniform1i(s_present_uMarginMirror, (int)(s_margin_mirror + 0.5f));
     /* The rasterized path already renders at the internal scale, so it has no
      * low-res source to reconstruct — keep the plain sample, unless the
      * internal image is larger than the output: then resolve its area. */
@@ -10710,7 +10719,7 @@ static void margin_snapshot_save(GLuint src_fbo, int srcS) {
  * back in over the same band, so the clamp itself is hidden beyond it.
  * Gameplay frames only (same gate as the feather); live toggle join_clamp. */
 int g_join_clamp = 0;
-int g_margin_mirror = 1;
+int g_margin_mirror = 0;   /* 0 off (default: native-wide borders untouched), 1 edge-column, 2 mirror, 3 colour-delta */
 static void wide_clamp_join_edges(GLuint wide_fbo, int base_x, int S) {
     if (!p_glBlitFramebuffer || g_wide_w <= 0 || g_wide_off <= 0 || S <= 0) return;
     const int native_w = g_wide_w - 2 * g_wide_off;
@@ -10868,9 +10877,9 @@ static int present_wide_fbo_impl(int disp_x, int disp_y, int disp_h, int linear)
              * join is continuous and the side tones match the 4:3 edge.
              * Interiors (church 0x80054798), intro/title/menu keep their
              * plain margins. */
-            if (g_margin_mirror && gpu_ws_fm_only_recent() &&
+            if (g_margin_mirror > 0 && gpu_ws_fm_only_recent() &&
                 wide_center_is_canonical())
-                s_margin_mirror = 1.f;
+                s_margin_mirror = (float)g_margin_mirror;
         }
     }
     present_target_quad(tex, (float)g_wide_w * wext, (float)VRAM_H * wext,
