@@ -645,6 +645,7 @@ static uint32_t ws_fm_hit_frame = (uint32_t)-1000;
  * renderer ran recently" test wrongly matches them; requiring every renderer
  * seen in the frame to be listed excludes them permanently. */
 static uint32_t ws_fm_only_frame = (uint32_t)-1000;
+static uint32_t ws_fm_bad_frame  = (uint32_t)-1000;
 static uint32_t ws_fm_scan_frame = (uint32_t)-1;
 static int      ws_fm_scan_seen = 0, ws_fm_scan_all = 1;
 void gpu_ws_set_fm_renderers(const uint32_t *addrs, int count) {
@@ -663,8 +664,17 @@ int gpu_ws_fm_renderer_now(void) {
            (uint32_t)s_frame_count - ws_fm_hit_frame <= 2u;
 }
 int gpu_ws_fm_only_recent(void) {
-    return ws_fm_renderer_count > 0 &&
-           (uint32_t)s_frame_count - ws_fm_only_frame <= 2u;
+    /* [widescreen] DW7's GTE renderers run in bursts: the world is drawn into
+     * a hidden work buffer on alternating frames, so a 2-frame window from
+     * the last all-fm frame expired between bursts and made the present-stage
+     * margin correction blink (left side flickering darker). Hold the
+     * exterior classification briefly across those gaps, but veto it at once
+     * when any non-fm renderer has run in a later frame — an interior
+     * (church 0x80054798) or a battle must never get the town treatment. */
+    uint32_t f = (uint32_t)s_frame_count;
+    if (ws_fm_renderer_count <= 0) return 0;
+    if (ws_fm_bad_frame >= ws_fm_only_frame) return 0;
+    return f - ws_fm_only_frame <= 30u;
 }
 int gpu_ws_fm_renderer_recent(void) {
     /* Latched, not windowed: the renderer runs in bursts and a short window
@@ -704,7 +714,8 @@ void psx_ws_note_gte_ra(uint32_t ra) {
             ws_fm_scan_seen = 0;
             ws_fm_scan_all = 1;
         }
-        if (hit) ws_fm_scan_seen = 1; else ws_fm_scan_all = 0;
+        if (hit) ws_fm_scan_seen = 1;
+        else { ws_fm_scan_all = 0; ws_fm_bad_frame = f; }
         if (ws_fm_scan_seen && ws_fm_scan_all) ws_fm_only_frame = f;
     }
     if (ws_ext_renderer_count <= 0) return;
@@ -3631,6 +3642,60 @@ static int ws_nw_backdrop_stretch_quad(int32_t *vx, const int32_t *vy) {
     return 1;
 }
 
+/* [widescreen] Which reveal margin the triangle (i0,i1,i2) of a stretched
+ * full-frame backdrop quad continues: the triangle that owns a quad edge is
+ * the one with two vertices on it (0 = none, 1 = left, 2 = right). The GL
+ * mirror reads gpu_ws_margin_owner so each margin is painted by the triangle
+ * whose affine colour plane is the exact continuation there - painting both
+ * margins with both triangles double-blends the semi-transparent quad and
+ * lets the later, divergent plane win (the visible 4:3 join). */
+int gpu_ws_margin_owner = 0;
+static int ws_margin_owner(const int32_t *vx, int i0, int i1, int i2) {
+    int32_t lo = vx[0], hi = vx[0];
+    for (int i = 1; i < 4; i++) { if (vx[i] < lo) lo = vx[i]; if (vx[i] > hi) hi = vx[i]; }
+    const int idx[3] = { i0, i1, i2 };
+    int nl = 0, nr = 0;
+    for (int k = 0; k < 3; k++) {
+        if (vx[idx[k]] - lo <= 1) nl++;
+        if (hi - vx[idx[k]] <= 1) nr++;
+    }
+    /* A triangle has 3 vertices: two on one quad edge own that margin. The
+     * third usually sits on the OPPOSITE edge, so the count on the other side
+     * must not disqualify. */
+    if (nl == 2 && nr < 2) return 1;
+    if (nr == 2 && nl < 2) return 2;
+    return 0;
+}
+
+/* [widescreen][diag] One-shot trace of shaded quads to wsdbg.log (the game's
+ * working directory): one line per distinct source address + radial/stretched
+ * state, with the raw packet words, transform spans and margin owners.
+ * Written with fopen/fclose so it lands on disk regardless of stderr
+ * buffering. Read-only diagnostic. */
+static void ws_dbg_quad(const int32_t *vx, const int32_t *vy,
+                        int raw_lo, int raw_hi, int radial, int stretched,
+                        int oa, int ob) {
+    static uint32_t seen[256]; static int nseen = 0;
+    uint32_t key = gp0_cmd_source_addr ^ ((uint32_t)radial << 30) ^ ((uint32_t)stretched << 29);
+    for (int i = 0; i < nseen; i++) if (seen[i] == key) return;
+    if (nseen >= 256) return;
+    seen[nseen++] = key;
+    int32_t lo = vx[0], hi = vx[0];
+    for (int i = 1; i < 4; i++) { if (vx[i] < lo) lo = vx[i]; if (vx[i] > hi) hi = vx[i]; }
+    FILE *f = fopen("wsdbg.log", "a");
+    if (!f) return;
+    fprintf(f, "quad src=%08X words=", gp0_cmd_source_addr);
+    for (int i = 0; i < 8 && i < gp0_words_needed; i++) fprintf(f, "%08X ", gp0_cmd_buf[i]);
+    fprintf(f, "raw=%d..%d post=%d..%d radial=%d stretched=%d owners=%d/%d "
+               "v=(%d,%d)(%d,%d)(%d,%d)(%d,%d) disp=(%d %d) marg=%d extra=%d "
+               "nwbd=%d nwact=%d hud=%d\n",
+            raw_lo, raw_hi, lo, hi, radial, stretched, oa, ob,
+            vx[0], vy[0], vx[1], vy[1], vx[2], vy[2], vx[3], vy[3],
+            ws_disp_x(), ws_disp_w(), psx_ws_x_margin(), ws_nw_extra(),
+            ws_nw_backdrop, ws_native_wide_active(), ws_nw_explicit_hud_delta(NULL));
+    fclose(f);
+}
+
 /* Polyline state */
 static uint16_t polyline_color;       /* mono polyline: current color */
 static int32_t  polyline_prev_x, polyline_prev_y;  /* previous vertex */
@@ -5476,13 +5541,31 @@ static void gp0_exec_shaded_quad(void) {
     int rej_a = gpu_triangle_rejected(vx, vy, 0, 1, 2);
     int rej_b = gpu_triangle_rejected(vx, vy, 2, 1, 3);
     if (rej_a && rej_b) return;
+    int raw_lo = vx[0], raw_hi = vx[0];
+    for (int i = 1; i < 4; i++) { if (vx[i] < raw_lo) raw_lo = vx[i]; if (vx[i] > raw_hi) raw_hi = vx[i]; }
     int radial_mask=ws_nw_radial_mask_transform(vx,vy);
+    int stretched = 0;
     if (!radial_mask) {
         ws_screen_transform_quad(vx);
         ws_auto_ui_transform_quad(vx, vy);
-        ws_nw_backdrop_stretch_quad(vx, vy);
+        stretched = ws_nw_backdrop_stretch_quad(vx, vy);
         ws_nw_hud_shift_vertices(vx, 4);
     }
+    /* Margin ownership for a full-frame quad: independent of the geometry
+     * stretch above (nw_backdrop is off by default; the reveal margins are
+     * filled by the warped mirror instead). bd_prim_gate gives such a quad
+     * gate 1, and the GL mirror applies the owner only then. */
+    int oa = 0, ob = 0;
+    {
+        int32_t lo = vx[0], hi = vx[0];
+        for (int i = 1; i < 4; i++) { if (vx[i] < lo) lo = vx[i]; if (vx[i] > hi) hi = vx[i]; }
+        int32_t native_w = ws_disp_w();
+        if (native_w > 0 && hi - lo >= native_w * 3 / 4) {
+            oa = ws_margin_owner(vx, 0, 1, 2);
+            ob = ws_margin_owner(vx, 2, 1, 3);
+        }
+    }
+    ws_dbg_quad(vx, vy, raw_lo, raw_hi, radial_mask, stretched, oa, ob);
     for (int i = 0; i < 4; i++) {
         vx[i] += draw_offset_x;
         vy[i] += draw_offset_y;
@@ -5501,17 +5584,21 @@ static void gp0_exec_shaded_quad(void) {
         int32_t tx[3] = { vx[0], vx[1], vx[2] };
         int32_t ty[3] = { vy[0], vy[1], vy[2] };
         prepare_precise_triangle(1, 3, 5, tx, ty);
+        gpu_ws_margin_owner = oa;
         gr_draw_gouraud_triangle(vx[0], vy[0], c[0],
                                  vx[1], vy[1], c[1],
                                  vx[2], vy[2], c[2]);
+        gpu_ws_margin_owner = 0;
     }
     if (!rej_b) {
         int32_t tx[3] = { vx[2], vx[1], vx[3] };
         int32_t ty[3] = { vy[2], vy[1], vy[3] };
         prepare_precise_triangle(5, 3, 7, tx, ty);
+        gpu_ws_margin_owner = ob;
         gr_draw_gouraud_triangle(vx[2], vy[2], c[2],
                                  vx[1], vy[1], c[1],
                                  vx[3], vy[3], c[3]);
+        gpu_ws_margin_owner = 0;
     }
 }
 

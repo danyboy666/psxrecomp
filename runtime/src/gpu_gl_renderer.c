@@ -420,7 +420,7 @@ static uint16_t *s_rth_vram_pub = NULL;   /* gpu.c's VRAM (guest-visible)      *
 static uint16_t *s_rth_vram_priv = NULL;  /* render thread's upload source     */
 /* Replay-side capture of guest state (valid only on the render thread). */
 static int       s_rthx_prim = 0;         /* current record carries prim tags  */
-static int       s_rthx_tagged = 0, s_rthx_backdrop = 0;
+static int       s_rthx_tagged = 0, s_rthx_backdrop = 0, s_rthx_owner = 0;
 static int       s_rths_flat_bd = 0, s_rths_vp_w = 0, s_rths_bg_full = 0;
 static inline int rth_replaying(void) { return s_rth_on && rt_on_render_thread(); }
 /* Frame generation (defined with the render-thread code near the end). */
@@ -432,6 +432,7 @@ static void      fg_flush(void);
 static void      fg_invalidate(void);
 static uint64_t  fg_tick(void *user, uint64_t now);
 static void      fg_note_guest_frame(void);
+extern int gpu_ws_margin_owner;          /* gpu.c: reveal margin owned by this prim */
 extern int psx_ws_prim_is_tagged(void);   /* gpu.c: is the current GP0 prim sprite-tagged? */
 extern int psx_ws_prim_in_backdrop(void); /* gpu.c: is its source addr in the flower-field struct? */
 extern int gpu_ws_nw_flat_backdrop_enabled(void); /* gpu.c: per-title flat backdrop opt-in */
@@ -440,6 +441,14 @@ static int ctx_prim_tagged(void) {
 }
 static int ctx_prim_in_backdrop(void) {
     return rth_replaying() ? (s_rthx_prim ? s_rthx_backdrop : 0) : psx_ws_prim_in_backdrop();
+}
+/* [widescreen] Margin ownership travels with the primitive, not with a live
+ * guest global: with the render thread active the prim is recorded on the
+ * emulation thread but rasterized later on the render thread, so reading
+ * gpu_ws_margin_owner there is a race (the value has already been reset, or
+ * belongs to a later prim). rth_prim_flags() captures it into the record. */
+static int ctx_margin_owner(void) {
+    return rth_replaying() ? (s_rthx_prim ? s_rthx_owner : 0) : gpu_ws_margin_owner;
 }
 static int ctx_flat_backdrop(void) {
     return rth_replaying() ? s_rths_flat_bd : gpu_ws_nw_flat_backdrop_enabled();
@@ -1653,6 +1662,7 @@ static const char *PRESENT_FS =
     "/* Join feather: blend the reveal back to the 4:3 edge colour so a residual\n"
     " * half-pixel/phase step at the splice boundary is not visible. */\n"
     "uniform float u_join_l, u_join_r, u_feather, u_join_texel;\n"
+    "uniform float u_join_row_texel; /* uv per native VRAM row */\n"
     "uniform int u_margin_mirror; /* gameplay: colour-match reveal margins to the 4:3 edge */\n"
     PSX_SCANLINE_UNIFORMS
     /* Catmull-Rom bicubic via 9 bilinear taps. Sharper than plain bilinear at
@@ -1752,6 +1762,30 @@ static const char *PRESENT_FS =
     "      c.rgb = mix(edr, c.rgb, -dr / u_feather);\n"
     "    }\n"
     "  }\n"
+    "  if (u_margin_mirror == 4) {\n"
+    "    /* Sky-only gradient continuation: extend the rendered 4:3 edge row\n"
+    "     * outward at its own horizontal slope. Sky-like rows only (blue or\n"
+    "     * near-white edge), so grass/mountain borders stay untouched. */\n"
+    "    float t8 = 8.0 * u_join_texel;\n"
+    "    float xe = (v_uv.x < u_join_l) ? (u_join_l + 0.5*u_join_texel)\n"
+    "                                   : (u_join_r - 0.5*u_join_texel);\n"
+    "    vec3 ed = texture(u_tex, vec2(xe, v_uv.y)).rgb;\n"
+    "    bool sky = (ed.b > ed.r + 0.04) || (min(min(ed.r, ed.g), ed.b) > 0.72);\n"
+    "    if (sky) {\n"
+    "      /* only true sky: the edge column must stay sky-like all the way up */\n"
+    "      for (int k = 1; k <= 8; k++) {\n"
+    "        float yy = v_uv.y - float(k) * 32.0 * u_join_row_texel;\n"
+    "        if (yy < 0.0) break;\n"
+    "        vec3 e = texture(u_tex, vec2(xe, yy)).rgb;\n"
+    "        if (!((e.b > e.r + 0.04) || (min(min(e.r, e.g), e.b) > 0.72))) { sky = false; break; }\n"
+    "      }\n"
+    "    }\n"
+    "    if (sky) {\n"
+    "      vec3 ei = texture(u_tex, vec2(xe + ((v_uv.x < u_join_l) ? t8 : -t8), v_uv.y)).rgb;\n"
+    "      float d = (v_uv.x < u_join_l) ? (u_join_l - v_uv.x) : (v_uv.x - u_join_r);\n"
+    "      c.rgb = clamp(ed + (ed - ei) * (d / (8.0 * u_join_texel)), 0.0, 1.0);\n"
+    "    }\n"
+    "  }\n"
     "  if (u_margin_mirror == 3) {\n"
     "    float wm = u_join_l;\n"
     "    if (v_uv.x < u_join_l) {\n"
@@ -1766,6 +1800,42 @@ static const char *PRESENT_FS =
     "      float d = clamp((v_uv.x - u_join_r) / wm, 0.0, 1.0);\n"
     "      float w = 1.0 - d; w = w*w*(3.0-2.0*w);\n"
     "      c.rgb = clamp(c.rgb + (ed - em) * w, 0.0, 1.0);\n"
+    "    }\n"
+    "  }\n"
+    "  if (u_margin_mirror == 5) {\n"
+    "    /* Seam matching like mode 3, but weighted by a CONTINUOUS sky-ness of\n"
+    "     * the canonical edge colour: only blue-dominant or near-white rows are\n"
+    "     * pulled onto the 4:3 edge, so terrain, buildings and water keep the\n"
+    "     * raw reveal untouched (mode 3's row-wide shift was the tearing).\n"
+    "     * Anti-flicker: the edge and margin samples are averaged over a short\n"
+    "     * vertical window (dither/noise), the correction is clamped, and rows\n"
+    "     * whose edge and margin disagree structurally (a moving object at the\n"
+    "     * join) are left alone. No hard per-row switch: the weight fades\n"
+    "     * smoothly, so there is no banding. */\n"
+    "    float wm = u_join_l;\n"
+    "    vec3 ed = vec3(0.0), em = vec3(0.0); float d = 2.0;\n"
+    "    bool left = v_uv.x < u_join_l;\n"
+    "    if (left || v_uv.x > u_join_r) {\n"
+    "      float xe = left ? (u_join_l + 0.5*u_join_texel) : (u_join_r - 0.5*u_join_texel);\n"
+    "      float xm = left ? (u_join_l - 0.5*u_join_texel) : (u_join_r + 0.5*u_join_texel);\n"
+    "      for (int k = -2; k <= 2; k++) {\n"
+    "        float yy = v_uv.y + float(k) * 2.0 * u_join_texel;\n"
+    "        ed += texture(u_tex, vec2(xe, yy)).rgb;\n"
+    "        em += texture(u_tex, vec2(xm, yy)).rgb;\n"
+    "      }\n"
+    "      ed /= 5.0; em /= 5.0;\n"
+    "      d = left ? clamp((u_join_l - v_uv.x) / wm, 0.0, 1.0)\n"
+    "               : clamp((v_uv.x - u_join_r) / wm, 0.0, 1.0);\n"
+    "    }\n"
+    "    if (d < 1.0) {\n"
+    "      float mn = min(min(ed.r, ed.g), ed.b);\n"
+    "      float sk = clamp(max((ed.b - ed.r - 0.02) * 8.0, (mn - 0.75) * 8.0), 0.0, 1.0);\n"
+    "      sk = sk * sk * (3.0 - 2.0 * sk);\n"
+    "      vec3 delta = ed - em;\n"
+    "      float dm = max(max(abs(delta.r), abs(delta.g)), abs(delta.b));\n"
+    "      if (dm > 0.12) sk = 0.0;   /* a moving object at the join: don't chase it */\n"
+    "      float w = 1.0 - d; w = w*w*(3.0-2.0*w) * sk;\n"
+    "      c.rgb = clamp(c.rgb + clamp(delta, vec3(-0.08), vec3(0.08)) * w, 0.0, 1.0);\n"
     "    }\n"
     "  }\n"
     /* MDEC decodes 4:2:0 video: one Cb/Cr pair per 2x2 pixels, upsampled by
@@ -3345,6 +3415,16 @@ static void wide_band_scissor_x(int x, int w) {
     glEnable(GL_SCISSOR_TEST);
     glScissor(x * s_out_scale, sy * s_out_scale, w * s_out_scale, sh * s_out_scale);
 }
+/* One reveal margin of the wide surface (native px): left [0, off) or right
+ * [off+native_w, wide_w). A stretched backdrop quad's triangle paints only
+ * the margin its edge owns (see gpu_ws_margin_owner in gpu.c). */
+static void wide_margin_scissor(int owner) {
+    int native_w = g_wide_w - 2 * g_wide_off;
+    if (native_w <= 0) return;
+    if (owner == 1) wide_band_scissor_x(0, g_wide_off);
+    else if (owner == 2) wide_band_scissor_x(g_wide_off + native_w,
+                                            g_wide_w - (g_wide_off + native_w));
+}
 static void wide_band_scissor(void) { wide_band_scissor_x(0, g_wide_w); }
 static void wide_target_begin(int dx, GLint uXoff, GLint uXhalf) {
     if (s_ws_ablate != 3)   /* ablate 3: no FBO rebind (draws land in hr — perf probe) */
@@ -3574,6 +3654,9 @@ static void wide_clear_bd_scale(GLint uScale, GLint uCenter) {
 static float s_tb[TEXBATCH_MAXV * TEXV];
 /* [widescreen] mirror-only UVs (gradient continuation, see above). */
 static float s_tb_uvfix[TEXBATCH_MAXV * 2];
+/* [widescreen] mirror-only Gouraud colours for a stretched textured backdrop
+ * prim (gradient continuation; see wide_bd_extrapolate_attr). */
+static float s_tb_colfix[TEXBATCH_MAXV * 3];
 static int   s_tb_n = 0;                    /* verts queued */
 static int   s_tb_semi = -2;
 static int   s_tb_depth = 0;                /* PGXP depth mode (batch key) */
@@ -4001,7 +4084,7 @@ static int wide_queue_live(void) {
     return s_wide_queue && !s_hiw && g_wide_cur && s_ws_ablate == 0;
 }
 static void wide_band_rows(int *sy, int *sh);
-static void hiw_wide_set(HiCmd *c, int gate) {
+static void hiw_wide_set(HiCmd *c, int gate, int owner) {
     c->wfbo = g_wide_cur;
     c->wdx = wide_dx();
     wide_bd_scale(gate, &c->wscale, &c->wcenter);
@@ -4016,34 +4099,41 @@ static void hiw_wide_set(HiCmd *c, int gate) {
         c->wsw = g_wide_w - view_pad_left - view_pad_right;
         wide_band_rows(&c->wsy, &c->wsh);
     }
+    if (owner) {   /* paint only the reveal margin this triangle owns */
+        int native_w = g_wide_w - 2 * g_wide_off;
+        if (native_w > 0) {
+            if (owner == 1) { c->wsx = 0; c->wsw = g_wide_off; }
+            else if (owner == 2) { c->wsx = g_wide_off + native_w; c->wsw = g_wide_w - c->wsx; }
+        }
+    }
 }
 
 /* Queue a textured batch for the window, and its native-wide mirror when
  * `mirror` (gate: its backdrop-stretch gate). Returns 1 when the mirror was
  * queued (the caller then skips its immediate mirror). */
-static int hiw_enqueue_tex(int nverts, int semi, int mirror, int gate) {
+static int hiw_enqueue_tex(const float *verts, int nverts, int semi, int mirror, int gate) {
     int wq = hiw_wide_queue_ok(mirror);
     if (!wq && !hiw_area_touches()) return 0;
-    HiCmd *c = hiw_enqueue(HQ_TEX, s_tb, nverts, TEXV);
+    HiCmd *c = hiw_enqueue(HQ_TEX, verts, nverts, TEXV);
     if (!c) { hiw_flush_queue(); return 0; }
     c->semi = (int8_t)semi;
     c->mask = (uint8_t)s_tb_mask;
     c->tex = s_tb_bank_tex ? s_tb_bank_tex : s_raw_tex;
     c->palette = s_tb_bank_tex && !s_tb_bank_live_clut ? s_tb_bank_tex : s_raw_tex;
     c->hd_tex = s_tb_hd_tex;
-    if (wq) hiw_wide_set(c, gate);
+    if (wq) hiw_wide_set(c, gate, 0);
     return wq;
 }
 
 static int hiw_enqueue_geo(const float *verts, int nverts, int semi, int mask,
-                           int mirror, int gate) {
+                           int mirror, int gate, int owner) {
     int wq = hiw_wide_queue_ok(mirror);
     if (!wq && !hiw_area_touches()) return 0;
     HiCmd *c = hiw_enqueue(HQ_GEO, verts, nverts, 6);
     if (!c) { hiw_flush_queue(); return 0; }
     c->semi = (int8_t)semi;
     c->mask = (uint8_t)(mask ? 1 : 0);
-    if (wq) hiw_wide_set(c, gate);
+    if (wq) hiw_wide_set(c, gate, owner);
     return wq;
 }
 
@@ -4252,8 +4342,20 @@ static void flush_tex_batch_impl(void) {
      * replayed in one render pass at the next sync point (see s_hq), with its
      * native-wide mirror. No-op unless that mode is engaged. */
     s_hq_depth_cur = dmode;
-    if ((hiw_on() || (mirror && wide_queue_live())) &&
-        hiw_enqueue_tex(nverts, semi, mirror, s_tb_gate)) mirror = 0;
+    if (hiw_on() || (mirror && wide_queue_live())) {
+        static float tq[TEXBATCH_MAXV * TEXV];
+        const float *qv = s_tb;
+        if (s_tb_gate == 1) {
+            memcpy(tq, s_tb, (size_t)nverts * TEXV * sizeof(float));
+            for (int i = 0; i < nverts; i++) {
+                tq[i * TEXV + 4] = s_tb_colfix[i * 3 + 0];
+                tq[i * TEXV + 5] = s_tb_colfix[i * 3 + 1];
+                tq[i * TEXV + 6] = s_tb_colfix[i * 3 + 2];
+            }
+            qv = tq;
+        }
+        if (hiw_enqueue_tex(qv, nverts, semi, mirror, s_tb_gate)) mirror = 0;
+    }
     s_hq_depth_cur = 0;
 
     if (mirror) {   /* native-wide mirror */
@@ -4262,14 +4364,16 @@ static void flush_tex_batch_impl(void) {
         gl_perf_mirror_begin();
         wide_target_begin(dx, s_tex_uXoff, s_tex_uXhalf);
         wide_set_bd_scale(s_tex_uXscale, s_tex_uXcenter);
-        if (s_tb_gate != 0) {
-            /* Canonical pass above keeps the true UVs; the reveal is drawn
-             * with the gradient-continued ones (no magnification). */
+        if (s_tb_gate == 1) {
+            /* Canonical pass above keeps the true vertices; the reveal is drawn
+             * with gradient-continued Gouraud colours (texture UVs unchanged:
+             * extrapolating them past the texture limits made a corner wedge). */
             static float ttmp[TEXBATCH_MAXV * TEXV];
             memcpy(ttmp, s_tb, (size_t)nverts * TEXV * sizeof(float));
             for (int i = 0; i < nverts; i++) {
-                ttmp[i * TEXV + 2] = s_tb_uvfix[i * 2 + 0];
-                ttmp[i * TEXV + 3] = s_tb_uvfix[i * 2 + 1];
+                ttmp[i * TEXV + 4] = s_tb_colfix[i * 3 + 0];
+                ttmp[i * TEXV + 5] = s_tb_colfix[i * 3 + 1];
+                ttmp[i * TEXV + 6] = s_tb_colfix[i * 3 + 2];
             }
             p_glBufferData(PSXGL_ARRAY_BUFFER,
                            (ptrdiff_t)(nverts * TEXV * sizeof(float)),
@@ -4316,6 +4420,39 @@ static float s_fbl[FLATBATCH_MAXL * 2 * 6];
 static int   s_fbl_at[FLATBATCH_MAXL];
 static int   s_fbl_n = 0;
 static int   s_fb_gate = 0;
+/* [widescreen] Reveal-margin owner of the queued flat triangles (0 none,
+ * 1 left, 2 right): gpu.c sets it around the two triangles of a stretched
+ * full-frame backdrop quad so each mirror draw paints only the margin its
+ * edge continues. A batch never mixes owners. */
+extern int gpu_ws_margin_owner;
+static int   s_fb_owner = 0;
+/* [widescreen][diag] One-shot trace of the mirror decision for owned triangles,
+ * appended to wsdbg.log (see gpu.c). Deduplicated per decision. */
+static uint64_t s_ws_dbg_mirror_seen = 0;
+static void ws_dbg_mirror(int gate, int owner, int canonical, int used, int mirror) {
+    if (gate < 0 || gate > 2 || owner < 0 || owner > 2) return;
+    unsigned key = (unsigned)(((gate * 3 + owner) * 2 + (canonical ? 1 : 0)) * 2 + (used ? 1 : 0));
+    if ((s_ws_dbg_mirror_seen >> key) & 1ull) return;
+    s_ws_dbg_mirror_seen |= 1ull << key;
+    FILE *f = fopen("wsdbg.log", "a");
+    if (!f) return;
+    fprintf(f, "mirror gate=%d owner=%d canonical=%d used=%d mirror=%d\n",
+            gate, owner, canonical, used, mirror);
+    fclose(f);
+}
+
+/* [widescreen][diag] One-shot trace of the owner-margin-rect decision, so a
+ * live capture can prove the rect replaced the warped triangle mirror. */
+static uint32_t s_ws_dbg_rect_seen = 0;
+static void ws_dbg_rect(int owner, int fmn, int gate, int mirror) {
+    unsigned key = (unsigned)(((owner * 2 + (fmn > 0 ? 1 : 0)) * 2 + (gate == 1)) * 2 + (mirror ? 1 : 0));
+    if (key > 31 || ((s_ws_dbg_rect_seen >> key) & 1u)) return;
+    s_ws_dbg_rect_seen |= 1u << key;
+    FILE *f = fopen("wsdbg.log", "a");
+    if (!f) return;
+    fprintf(f, "rect owner=%d fmn=%d gate=%d mirror=%d\n", owner, fmn, gate, mirror);
+    fclose(f);
+}
 
 static int mirror_flat_batch_center_only(int nverts) {
     if (!wide_center_is_canonical() || nverts <= 0) return 0;
@@ -4367,6 +4504,65 @@ int gl_renderer_batch_sites(int kind, int *lines, uint64_t *counts, int cap) {
     return n;
 }
 
+/* [widescreen] Owner margin rectangles: for a stretched full-frame quad's
+ * triangle that owns a reveal margin, the mirror is drawn as the margin
+ * RECTANGLE filled with that triangle's affine colour plane. A triangle can
+ * never cover the whole rectangle (its far edge always cuts a corner), which
+ * is the diagonal wedge where the two triangles' planes meet. v is the batch
+ * (x, y, r, g, b, a) vertices - its ORIGINAL colours, not the clamped
+ * extrapolated cfix, so the join is exact with no present-stage correction.
+ * owner is the margin (1 left, 2 right), dx wide_dx(). Returns vertices
+ * written to out (0 = not applicable). */
+static int wide_owner_margin_rects(const float *v, int nverts,
+                                   int owner, int dx, float *out, int cap) {
+    int native_w = g_wide_w - 2 * g_wide_off;
+    if (owner < 1 || owner > 2 || native_w <= 0 || nverts < 3 || cap < 6) return 0;
+    const int l0 = owner == 1 ? 0 : g_wide_off + native_w;
+    const int l1 = owner == 1 ? g_wide_off : g_wide_w;
+    const float x0 = (float)l0 - (float)dx, x1 = (float)l1 - (float)dx;
+    int n = 0;
+    for (int t = 0; t + 2 < nverts; t += 3) {
+        if (n + 6 > cap) break;
+        float xw[3], py[3];
+        for (int i = 0; i < 3; i++) {
+            xw[i] = v[(t + i) * 6 + 0];   /* original VRAM x, unwarped */
+            py[i] = v[(t + i) * 6 + 1];
+        }
+        float ry0 = py[0], ry1 = py[0];
+        for (int i = 1; i < 3; i++) { if (py[i] < ry0) ry0 = py[i]; if (py[i] > ry1) ry1 = py[i]; }
+        if (ry1 - ry0 < 1.0f) continue;
+        const float D = (xw[1] - xw[0]) * (py[2] - py[0]) - (xw[2] - xw[0]) * (py[1] - py[0]);
+        if (fabsf(D) < 1e-4f) continue;
+        const float alpha = v[t * 6 + 5];
+        const float cx[6] = { x0, x1, x0,  x1, x1, x0 };
+        const float cy[6] = { ry0, ry0, ry1, ry0, ry1, ry1 };
+        for (int k = 0; k < 6; k++) {
+            /* The plane is the prim's OWN affine colour plane (original
+             * unwarped vertex x and colours). wide_bd_extrapolate_colours
+             * clamps its extrapolated corner colours, which tilts that plane
+             * and leaves a constant seam offset the present shader had to
+             * chase frame by frame. Evaluate the true plane at the rect
+             * corner cx, whose final wide x is cx+dx = canonical x +
+             * g_wide_off: the margin then carries exactly the canonical
+             * colour for that column, with no present-stage correction. */
+            const float xq = cx[k];
+            const float u = ((xq - xw[0]) * (py[2] - py[0]) - (xw[2] - xw[0]) * (cy[k] - py[0])) / D;
+            const float w = ((xw[1] - xw[0]) * (cy[k] - py[0]) - (xq - xw[0]) * (py[1] - py[0])) / D;
+            float *o = &out[n * 6];
+            o[0] = cx[k]; o[1] = cy[k];
+            for (int c = 0; c < 3; c++) {
+                const float c0 = v[(t + 0) * 6 + 2 + c], c1 = v[(t + 1) * 6 + 2 + c],
+                            c2 = v[(t + 2) * 6 + 2 + c];
+                float val = c0 + u * (c1 - c0) + w * (c2 - c0);
+                o[2 + c] = val < 0.f ? 0.f : val > 1.f ? 1.f : val;
+            }
+            o[5] = alpha;
+            n++;
+        }
+    }
+    return n;
+}
+
 static void flush_flat_batch_impl(void) {
     if (s_fb_n == 0) return;
     wide_stencil_ready();   /* before any of this batch's GL state */
@@ -4375,9 +4571,21 @@ static void flush_flat_batch_impl(void) {
     int nverts = s_fb_n, semi = s_fb_semi, mask = s_fb_mask, nl = s_fbl_n;
     const int b3d = nl ? -1 : s_fb_b3d;   /* lines in the batch: mixed */
     int dmode = s_fb_depth;
+    /* Owned margin (see gpu_ws_margin_owner): only when the centre is
+     * canonically blitted (otherwise the mirror must paint it too) and the
+     * prim is a stretched backdrop (gate 1 carries the continued colours). */
+    int owner = (s_fb_gate == 1 && wide_center_is_canonical()) ? s_fb_owner : 0;
     GLenum fmode = s_fb_mode;
     s_fb_n = 0;
     s_fbl_n = 0;
+    /* Owner margin: draw the margin rectangle itself, filled with the owning
+     * triangle's plane (a triangle can never cover the whole margin, which is
+     * the diagonal wedge at the join). See wide_owner_margin_rects. */
+    static float fmq[(FLATBATCH_MAXV + 2 * FLATBATCH_MAXL) * 6];
+    int fmn = 0;
+    if (owner && fmode == GL_TRIANGLES)
+        fmn = wide_owner_margin_rects(s_fb, nverts, owner, wide_dx(),
+                                     fmq, FLATBATCH_MAXV + 2 * FLATBATCH_MAXL);
 
     hr_begin(1);
     if (semi >= 0) apply_psx_blend(semi); else glDisable(GL_BLEND);
@@ -4395,14 +4603,30 @@ static void flush_flat_batch_impl(void) {
     depth_restore_ex(dmode, 0, nverts);
     int mirror = g_wide_cur && !s_wide_suppress && s_ws_ablate != 1 &&
                  !(!g_ws_bd_stretch_on && mirror_flat_batch_center_only(nverts));
+    if (s_fb_gate) ws_dbg_mirror(s_fb_gate, s_fb_owner, wide_center_is_canonical(), owner, mirror);
+    if (s_fb_gate == 1 && wide_center_is_canonical())
+        ws_dbg_rect(s_fb_owner, fmn, s_fb_gate, mirror);
     if (mirror) {
         float sc, ce;
         wide_bd_scale(s_fb_gate, &sc, &ce);
         wst_note_draw(g_wide_cur, s_fb, nverts, 6, wide_dx(), sc, ce, s_mask_check);
     }
     s_hq_depth_cur = dmode;
-    if ((hiw_on() || (mirror && fmode == GL_TRIANGLES && wide_queue_live())) &&
-        hiw_enqueue_geo(s_fb, nverts, semi, mask, mirror, s_fb_gate)) mirror = 0;
+    if (hiw_on() || (mirror && fmode == GL_TRIANGLES && wide_queue_live())) {
+        static float fq[(FLATBATCH_MAXV + 2 * FLATBATCH_MAXL) * 6];
+        const float *qv = s_fb;
+        if (s_fb_gate == 1 && fmode == GL_TRIANGLES) {
+            memcpy(fq, s_fb, (size_t)(nverts + 2 * nl) * 6 * sizeof(float));
+            for (int i = 0; i < nverts; i++) {
+                fq[i * 6 + 2] = s_fb_cfix[i * 3 + 0];
+                fq[i * 6 + 3] = s_fb_cfix[i * 3 + 1];
+                fq[i * 6 + 4] = s_fb_cfix[i * 3 + 2];
+            }
+            qv = fq;
+        }
+        if (hiw_enqueue_geo(fmn ? fmq : qv, fmn ? fmn : nverts, semi, mask,
+                            mirror, fmn ? 0 : s_fb_gate, owner)) mirror = 0;
+    }
     s_hq_depth_cur = 0;
 
     if (mirror) {
@@ -4410,23 +4634,32 @@ static void flush_flat_batch_impl(void) {
         s_bd_gate = s_fb_gate;
         gl_perf_mirror_begin();
         wide_target_begin(dx, s_geo_uXoff, s_geo_uXhalf);
-        wide_set_bd_scale(s_geo_uXscale, s_geo_uXcenter);
-        if (s_fb_gate == 1 && fmode == GL_TRIANGLES) {
-            /* The canonical pass above keeps the true colours; the reveal is
-             * drawn from the gradient-continued ones (no magnification). */
-            static float tmp[(FLATBATCH_MAXV + 2 * FLATBATCH_MAXL) * 6];
-            memcpy(tmp, s_fb, (size_t)(nverts + 2 * nl) * 6 * sizeof(float));
-            for (int i = 0; i < nverts; i++) {
-                tmp[i * 6 + 2] = s_fb_cfix[i * 3 + 0];
-                tmp[i * 6 + 3] = s_fb_cfix[i * 3 + 1];
-                tmp[i * 6 + 4] = s_fb_cfix[i * 3 + 2];
+        if (fmn) {
+            /* the margin rectangle: positions already in VRAM space, the
+             * plane colours baked in - no magnification warp. */
+            wide_clear_bd_scale(s_geo_uXscale, s_geo_uXcenter);
+            p_glBufferData(PSXGL_ARRAY_BUFFER, (ptrdiff_t)(fmn * 6 * sizeof(float)),
+                           fmq, PSXGL_STREAM_DRAW);
+        } else {
+            wide_set_bd_scale(s_geo_uXscale, s_geo_uXcenter);
+            if (s_fb_gate == 1 && fmode == GL_TRIANGLES) {
+                /* The canonical pass above keeps the true colours; the reveal is
+                 * drawn from the gradient-continued ones (no magnification). */
+                static float tmp[(FLATBATCH_MAXV + 2 * FLATBATCH_MAXL) * 6];
+                memcpy(tmp, s_fb, (size_t)(nverts + 2 * nl) * 6 * sizeof(float));
+                for (int i = 0; i < nverts; i++) {
+                    tmp[i * 6 + 2] = s_fb_cfix[i * 3 + 0];
+                    tmp[i * 6 + 3] = s_fb_cfix[i * 3 + 1];
+                    tmp[i * 6 + 4] = s_fb_cfix[i * 3 + 2];
+                }
+                p_glBufferData(PSXGL_ARRAY_BUFFER,
+                               (ptrdiff_t)((nverts + 2 * nl) * 6 * sizeof(float)),
+                               tmp, PSXGL_STREAM_DRAW);
             }
-            p_glBufferData(PSXGL_ARRAY_BUFFER,
-                           (ptrdiff_t)((nverts + 2 * nl) * 6 * sizeof(float)),
-                           tmp, PSXGL_STREAM_DRAW);
         }
+        if (owner) wide_margin_scissor(owner);
         depth_apply_ex(dmode, 0);
-        if (s_ws_ablate != 2) BCLS_DRAW(semi, dmode, mask, s_mask_check, b3d, glDrawArrays(fmode, 0, nverts));
+        if (s_ws_ablate != 2) BCLS_DRAW(semi, dmode, mask, s_mask_check, b3d, glDrawArrays(fmode, 0, fmn ? fmn : nverts));
         depth_restore_ex(dmode, 0, nverts);
         wide_clear_bd_scale(s_geo_uXscale, s_geo_uXcenter);
         wide_target_end(s_geo_uXoff, s_geo_uXhalf);
@@ -4656,9 +4889,12 @@ static void seam_sz(const float B[3][3], float z[3]) {
 }
 
 /* [widescreen] Continue an interpolated attribute across the warped backdrop
- * span at its ORIGINAL slope (see wide_bd_extrapolate_colours). a is n
- * vertices of `stride` floats; gate selects the warp (1 = magnify about the
- * centre, 2 = expand beyond the canonical edges). */
+ * span at its ORIGINAL slope. a is n vertices of `stride` floats; gate selects
+ * the warp (1 = magnify about the centre, 2 = expand beyond the canonical
+ * edges). The stretched backdrop's attributes are an affine field per triangle:
+ * evaluate that 2D plane from all three vertices at each WARPED vertex position
+ * (xi,yi). Using only one neighbour (the old error) ignored the gradient across
+ * the other edge and produced wrong values / corner wedges on 2D sky gradients. */
 static void wide_bd_extrapolate_attr(const int *xs, const int *ys, float *a,
                                      int n, int stride, int gate) {
     int native_w = g_wide_w - 2 * g_wide_off;
@@ -4667,34 +4903,58 @@ static void wide_bd_extrapolate_attr(const int *xs, const int *ys, float *a,
     const float l = (float)g_wide_cur_base, r = l + (float)native_w;
     const float C = l + (float)native_w * 0.5f;
     float out[4 * 3];
+    float xp[4];
     for (int i = 0; i < n; i++) {
         const float xi = (float)xs[i];
-        float xp;
-        if (gate == 2) xp = xi < l ? l + (xi - l) * S : xi > r ? r + (xi - r) * S : xi;
-        else           xp = (xi - C) * S + C;
-        int j = -1, best = 0x7FFFFFFF;
-        for (int k = 0; k < n; k++) {
-            if (k == i || xs[k] == xs[i]) continue;
-            int score = abs(xs[k] - xs[i]) + 4 * abs(ys[k] - ys[i]);
-            if (score < best) { best = score; j = k; }
+        xp[i] = gate == 2 ? (xi < l ? l + (xi - l) * S : xi > r ? r + (xi - r) * S : xi)
+                          : (xi - C) * S + C;
+    }
+    /* Find a non-degenerate triple for the affine plane. */
+    int t0 = -1, t1 = -1, t2 = -1; float D = 0.0f;
+    for (int i = 0; i < n && t0 < 0; i++)
+        for (int j = i + 1; j < n && t0 < 0; j++)
+            for (int k = j + 1; k < n && t0 < 0; k++) {
+                float d = (float)(xs[j] - xs[i]) * (float)(ys[k] - ys[i]) -
+                          (float)(xs[k] - xs[i]) * (float)(ys[j] - ys[i]);
+                if (fabsf(d) > 1e-4f) { t0 = i; t1 = j; t2 = k; D = d; }
+            }
+    if (t0 < 0) {
+        /* Collinear: fall back to a linear continuation along the x span. */
+        for (int i = 0; i < n; i++) {
+            int j = i, best = -1;
+            for (int k = 0; k < n; k++) if (k != i) {
+                int sc = abs(xs[k] - xs[i]) + 4 * abs(ys[k] - ys[i]);
+                if (best < 0 || sc < best) { best = sc; j = k; }
+            }
+            const int dx = xs[j] - xs[i];
+            const float t = (dx && j != i) ? (xp[i] - (float)xs[i]) / (float)dx : 0.0f;
+            for (int c = 0; c < stride; c++)
+                out[i * stride + c] = (j == i) ? a[i * stride + c]
+                    : a[i * stride + c] + t * (a[j * stride + c] - a[i * stride + c]);
         }
-        const float t = j < 0 ? 0.0f : (xp - xi) / (float)(xs[j] - xs[i]);
+        for (int i = 0; i < n * stride; i++) a[i] = out[i];
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        const float px = (float)xs[i], py = (float)ys[i];
+        const float u = ((xp[i] - (float)xs[t0]) * (float)(ys[t2] - ys[t0]) -
+                         (float)(xs[t2] - xs[t0]) * (py - (float)ys[t0])) / D;
+        const float v = ((float)(xs[t1] - xs[t0]) * (py - (float)ys[t0]) -
+                         (xp[i] - (float)xs[t0]) * (float)(ys[t1] - ys[t0])) / D;
+        (void)px;
         for (int c = 0; c < stride; c++) {
-            const float av = a[i * stride + c];
-            out[i * stride + c] = j < 0 ? av : av + t * (a[j * stride + c] - av);
+            const float a0 = a[t0 * stride + c], a1 = a[t1 * stride + c], a2 = a[t2 * stride + c];
+            out[i * stride + c] = a0 + u * (a1 - a0) + v * (a2 - a0);
         }
     }
     for (int i = 0; i < n * stride; i++) a[i] = out[i];
 }
 
-/* [widescreen] Margin colour continuation for the flat-backdrop stretch.
- * The wide pass warps flat backdrop X about the screen centre by
- * g_wide_w/native_w so the 4:3 art reaches the reveal. Warping the GEOMETRY is
- * right, but interpolating the ORIGINAL vertex colours over the widened span
- * magnifies the gradient - the "fisheye" seen in the overworld. Re-evaluate
- * each vertex colour at its WARPED position along the primitive's own colour
- * line instead: the reveal then continues the gradient at its original slope
- * (and the join matches the canonical edge exactly). */
+/* [widescreen] Margin colour continuation for the flat-backdrop stretch. Same
+ * affine 2D-plane evaluation as wide_bd_extrapolate_attr, per RGB555 channel:
+ * the stretched geometry then carries the colour the 4:3 gradient would have at
+ * every wide column, so the sky is continuous at both joins with no step and no
+ * corner triangles. */
 static void wide_bd_extrapolate_colours(const int *xs, const int *ys,
                                         uint16_t *cs, int n) {
     int native_w = g_wide_w - 2 * g_wide_off;
@@ -4702,20 +4962,47 @@ static void wide_bd_extrapolate_colours(const int *xs, const int *ys,
     const float S = (float)g_wide_w / (float)native_w;
     const float C = (float)g_wide_cur_base + (float)native_w * 0.5f;
     uint16_t out[4];
+    float xp[4];
+    for (int i = 0; i < n; i++)
+        xp[i] = ((float)xs[i] - C) * S + C;
+    int t0 = -1, t1 = -1, t2 = -1; float D = 0.0f;
+    for (int i = 0; i < n && t0 < 0; i++)
+        for (int j = i + 1; j < n && t0 < 0; j++)
+            for (int k = j + 1; k < n && t0 < 0; k++) {
+                float d = (float)(xs[j] - xs[i]) * (float)(ys[k] - ys[i]) -
+                          (float)(xs[k] - xs[i]) * (float)(ys[j] - ys[i]);
+                if (fabsf(d) > 1e-4f) { t0 = i; t1 = j; t2 = k; D = d; }
+            }
     for (int i = 0; i < n; i++) {
-        float xp = ((float)xs[i] - C) * S + C;
-        int j = -1, best = 0x7FFFFFFF;
-        for (int k = 0; k < n; k++) {
-            if (k == i || xs[k] == xs[i]) continue;
-            int score = abs(xs[k] - xs[i]) + 4 * abs(ys[k] - ys[i]);
-            if (score < best) { best = score; j = k; }
+        float fv[3] = {0,0,0};
+        if (t0 >= 0) {
+            const float u = ((xp[i] - (float)xs[t0]) * (float)(ys[t2] - ys[t0]) -
+                             (float)(xs[t2] - xs[t0]) * ((float)ys[i] - (float)ys[t0])) / D;
+            const float v = ((float)(xs[t1] - xs[t0]) * ((float)ys[i] - (float)ys[t0]) -
+                             (xp[i] - (float)xs[t0]) * (float)(ys[t1] - ys[t0])) / D;
+            for (int c = 0; c < 3; c++) {
+                const float a0 = (float)((cs[t0] >> (5 * c)) & 0x1F);
+                const float a1 = (float)((cs[t1] >> (5 * c)) & 0x1F);
+                const float a2 = (float)((cs[t2] >> (5 * c)) & 0x1F);
+                fv[c] = a0 + u * (a1 - a0) + v * (a2 - a0);
+            }
+        } else {
+            int j = i, best = -1;
+            for (int k = 0; k < n; k++) if (k != i) {
+                int sc = abs(xs[k] - xs[i]) + 4 * abs(ys[k] - ys[i]);
+                if (best < 0 || sc < best) { best = sc; j = k; }
+            }
+            const int dx = xs[j] - xs[i];
+            const float t = (j != i && dx) ? (xp[i] - (float)xs[i]) / (float)dx : 0.0f;
+            for (int c = 0; c < 3; c++) {
+                const float a0 = (float)((cs[i] >> (5 * c)) & 0x1F);
+                const float aj = (float)((cs[j] >> (5 * c)) & 0x1F);
+                fv[c] = a0 + t * (aj - a0);
+            }
         }
-        if (j < 0) { out[i] = cs[i]; continue; }
-        const float t = (xp - (float)xs[i]) / (float)(xs[j] - xs[i]);
         int ch[3];
         for (int c = 0; c < 3; c++) {
-            const int a = (cs[i] >> (5 * c)) & 0x1F, b = (cs[j] >> (5 * c)) & 0x1F;
-            float v = (float)a + t * (float)(b - a);
+            const float v = fv[c];
             int q = (int)(v + (v >= 0.f ? 0.5f : -0.5f));
             ch[c] = q < 0 ? 0 : q > 31 ? 31 : q;
         }
@@ -4868,7 +5155,7 @@ static void gpu_geometry(GLenum mode, const int *xs, const int *ys,
         }
         if ((hiw_on() || (mirror && draw_mode == GL_TRIANGLES && wide_queue_live())) &&
             hiw_enqueue_geo(draw_mode == GL_TRIANGLES && is_line ? quad : verts,
-                            draw_n, semi, s_mask_set, mirror, bd_prim_gate(xs, n, 0)))
+                            draw_n, semi, s_mask_set, mirror, bd_prim_gate(xs, n, 0), 0))
             mirror = 0;
         if (mirror) {
             int dx = wide_dx();
@@ -4886,6 +5173,7 @@ static void gpu_geometry(GLenum mode, const int *xs, const int *ys,
     }
 
     int gate = bd_prim_gate(xs, n, 0);
+    int owner = ctx_margin_owner();
     uint16_t cfix[4];
     const int fix_wide = (gate == 1 && n <= 4);
     if (fix_wide) {
@@ -4898,6 +5186,7 @@ static void gpu_geometry(GLenum mode, const int *xs, const int *ys,
     const int b3d = s_bcls_on && n == 3 && pgxp_tri_is_3d();
     if (s_fb_n > 0 && (s_fb_mode != GL_TRIANGLES || s_fb_semi != semi ||
                        s_fb_mask != (int)s_mask_set || s_fb_gate != gate ||
+                       s_fb_owner != owner ||
                        s_fb_depth != dmode || s_fb_b3d != b3d))
         flush_flat_batch();
     if (s_fb_n + n > FLATBATCH_MAXV)
@@ -4906,6 +5195,7 @@ static void gpu_geometry(GLenum mode, const int *xs, const int *ys,
     s_fb_semi = semi;
     s_fb_mask = (int)s_mask_set;
     s_fb_gate = gate;
+    s_fb_owner = owner;
     s_fb_depth = dmode;
     s_fb_b3d = b3d;
 
@@ -5088,10 +5378,20 @@ static void gpu_textured_triangle(const int *xs, const int *ys,
             uvfx[i * 2 + 0] = s_projected_uv_valid ? s_projected_u[i] : (float)us[i];
             uvfx[i * 2 + 1] = s_projected_uv_valid ? s_projected_v[i] : (float)vs[i];
         }
-        if (gate != 0) wide_bd_extrapolate_attr(xs, ys, uvfx, 3, 2, gate);
+        /* Texture UVs are NOT extrapolated: they leave the texture's valid
+         * limits and clamp/wrap into a corner wedge. The 4:3 sky's colour is
+         * Gouraud, so continue the vertex colours instead. */
         for (int i = 0; i < 3; i++) {
             s_tb_uvfix[(s_tb_n + i) * 2 + 0] = uvfx[i * 2 + 0];
             s_tb_uvfix[(s_tb_n + i) * 2 + 1] = uvfx[i * 2 + 1];
+        }
+        float colfx[9];
+        for (int i = 0; i < 9; i++) colfx[i] = col[i];
+        if (gate == 1) wide_bd_extrapolate_attr(xs, ys, colfx, 3, 3, gate);
+        for (int i = 0; i < 3; i++) {
+            s_tb_colfix[(s_tb_n + i) * 3 + 0] = colfx[i * 3 + 0];
+            s_tb_colfix[(s_tb_n + i) * 3 + 1] = colfx[i * 3 + 1];
+            s_tb_colfix[(s_tb_n + i) * 3 + 2] = colfx[i * 3 + 2];
         }
         for (int i = 0; i < 3; i++, vp += TEXV) {
             vp[0] = s_pc_valid ? s_pc_x[i] : (float)xs[i];
@@ -5938,9 +6238,10 @@ static int s_fmv_filter_cfg = 0;          /* VIDEO_FMV_FILTER_NEAREST */
 static int s_fmv_chroma = 0, s_present_d24 = 0;
 static GLint s_present_uChroma = -1;
 static GLint s_present_uJoinL = -1, s_present_uJoinR = -1;
-static GLint s_present_uFeather = -1, s_present_uJoinTexel = -1, s_present_uMarginMirror = -1;
+static GLint s_present_uFeather = -1, s_present_uJoinTexel = -1, s_present_uMarginMirror = -1, s_present_uJoinRowTexel = -1;
 /* Set by the wide present just before present_target_quad(); 0 = no-op. */
 static float s_join_l = 0.f, s_join_r = 0.f, s_join_feather = 0.f, s_join_texel = 0.f;
+static float s_join_row_texel = 0.f;
 static float s_margin_mirror = 0.f;   /* 1 = present colour-matches margins to the canonical edge */
 static uint64_t s_fmv_chroma_frames = 0;
 void gl_renderer_set_fmv_chroma_smoothing(int on) {
@@ -6724,6 +7025,7 @@ int gl_renderer_init_context(SDL_Window *win) {
             s_present_uFeather = p_glGetUniformLocation(s_present_prog, "u_feather");
             s_present_uJoinTexel = p_glGetUniformLocation(s_present_prog, "u_join_texel");
             s_present_uMarginMirror = p_glGetUniformLocation(s_present_prog, "u_margin_mirror");
+            s_present_uJoinRowTexel = p_glGetUniformLocation(s_present_prog, "u_join_row_texel");
             s_present_uScanline =
                 p_glGetUniformLocation(s_present_prog, "u_scanline");
             s_present_uScanStrength =
@@ -10266,6 +10568,7 @@ static void present_target_quad(GLuint tex, float tex_w, float tex_h,
         p_glUniform1f(s_present_uJoinR, s_join_r);
         p_glUniform1f(s_present_uFeather, s_join_feather);
         p_glUniform1f(s_present_uJoinTexel, s_join_texel);
+        if (s_present_uJoinRowTexel >= 0) p_glUniform1f(s_present_uJoinRowTexel, s_join_row_texel);
     }
     if (s_present_uMarginMirror >= 0)
         p_glUniform1i(s_present_uMarginMirror, (int)(s_margin_mirror + 0.5f));
@@ -10719,7 +11022,7 @@ static void margin_snapshot_save(GLuint src_fbo, int srcS) {
  * back in over the same band, so the clamp itself is hidden beyond it.
  * Gameplay frames only (same gate as the feather); live toggle join_clamp. */
 int g_join_clamp = 0;
-int g_margin_mirror = 0;   /* 0 off (default: native-wide borders untouched), 1 edge-column, 2 mirror, 3 colour-delta */
+int g_margin_mirror = 0;   /* 0 off (default: native-wide borders untouched; the source-side owner rect makes the join exact), 1 edge-column, 2 mirror, 3 colour-delta, 4 sky gradient continuation (experimental), 5 sky-weighted seam match (live A/B) */
 static void wide_clamp_join_edges(GLuint wide_fbo, int base_x, int S) {
     if (!p_glBlitFramebuffer || g_wide_w <= 0 || g_wide_off <= 0 || S <= 0) return;
     const int native_w = g_wide_w - 2 * g_wide_off;
@@ -10871,6 +11174,7 @@ static int present_wide_fbo_impl(int disp_x, int disp_y, int disp_h, int linear)
             s_join_r = (float)(ww - off) / (float)ww;
             s_join_feather = 0.0f;
             s_join_texel = 1.0f / ((float)ww * (float)as);
+            s_join_row_texel = 1.0f / ((float)VRAM_H * (float)as);
             /* Gameplay frames only (every GTE renderer of the frame is in
              * fm_renderers): colour-match the margins to the canonical edge
              * with a blur-style edge delta fading across the margin. The
@@ -11504,6 +11808,7 @@ static uint64_t s_rth_presents = 0, s_rth_presents_stale = 0;
 #define RTHF_PRIM      0x0001u
 #define RTHF_TAGGED    0x0002u
 #define RTHF_BD_SHIFT  2          /* bits 2-3: psx_ws_prim_in_backdrop() 0..3 */
+#define RTHF_OWNER_SHIFT 4       /* bits 4-5: gpu_ws_margin_owner() 0..2 */
 
 static void rth_mirror_resync(void) {
     s_rthm_scale = s_out_scale;
@@ -11567,6 +11872,7 @@ static uint16_t rth_prim_flags(void) {
         f |= (uint16_t)((psx_ws_prim_in_backdrop() & 3) << RTHF_BD_SHIFT);
     else if (psx_ws_prim_is_tagged())
         f |= RTHF_TAGGED;
+    f |= (uint16_t)((ctx_margin_owner() & 3) << RTHF_OWNER_SHIFT);
     return f;
 }
 
@@ -12588,6 +12894,7 @@ static void fg_replay(const FgList *a, const FgList *b, double t, GLuint gen_wid
         s_rthx_prim = (h.flags & RTHF_PRIM) != 0;
         s_rthx_tagged = (h.flags & RTHF_TAGGED) != 0;
         s_rthx_backdrop = (h.flags >> RTHF_BD_SHIFT) & 3;
+        s_rthx_owner = (h.flags >> RTHF_OWNER_SHIFT) & 3;
         const int area[4] = { s_area_x1, s_area_y1, s_area_x2, s_area_y2 };
         const int in = !s_fg_replay_objects_only && fg_area_meets(area, disp);
         switch (h.op) {
@@ -12735,6 +13042,7 @@ static void fg_replay(const FgList *a, const FgList *b, double t, GLuint gen_wid
         (void)pc_pending;
     }
     s_rthx_prim = 0;
+    s_rthx_owner = 0;
     flush_line_batch();
     flush_flat_batch();
     flush_tex_batch();
@@ -14322,6 +14630,7 @@ static void gl_rth_exec(void *user, const RtCmd *c, const void *payload) {
     s_rthx_prim = (c->flags & RTHF_PRIM) != 0;
     s_rthx_tagged = (c->flags & RTHF_TAGGED) != 0;
     s_rthx_backdrop = (c->flags >> RTHF_BD_SHIFT) & 3;
+    s_rthx_owner = (c->flags >> RTHF_OWNER_SHIFT) & 3;
     if (c->op == RTH_FRAME) { rthf_end(); return; }
     if (!s_rthf_open && (atomic_load_explicit(&s_rthf_want, memory_order_relaxed) || s_fg_on))
         rthf_begin();
@@ -14419,6 +14728,7 @@ static void gl_rth_exec(void *user, const RtCmd *c, const void *payload) {
     default: break;
     }
     s_rthx_prim = 0;
+    s_rthx_owner = 0;
 }
 
 static void gl_rth_ctx(void *user, int current) {
