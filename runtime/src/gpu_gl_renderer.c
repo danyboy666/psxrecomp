@@ -11087,10 +11087,16 @@ static int present_wide_fbo_impl(int disp_x, int disp_y, int disp_h, int linear)
                                       wide_as > 0 ? wide_as : s_out_scale);
     }
     /* Feed the snapshot AFTER the copy above: it is consumed one present
-     * later, matching the displayed buffer's one-frame-old centre. */
+     * later, matching the displayed buffer's one-frame-old centre.
+     * ONLY while the 3D scene is live: on a paused frame (post-battle
+     * EXP/result screen, or the guest stall) ws_clear_all_reveal_margins()
+     * has just blacked every display base's sides, so saving here would
+     * poison the snapshot with black margins and the one-present-delayed
+     * refill above would keep painting black bars forever. Retain the last
+     * LIVE snapshot instead; the refill restores those sides each present. */
     {
         const int sbase = (int)psx_ws_scene_base();
-        if (sbase >= 0) {
+        if (sbase >= 0 && psx_ws_scene_live()) {
             for (int i = 0; i < WIDE_MAX_SURF; i++)
                 if (s_wide_fbo[i] && s_wide_base[i] == sbase) {
                     margin_snapshot_save(s_wide_fbo[i],

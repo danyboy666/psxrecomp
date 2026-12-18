@@ -204,6 +204,9 @@ static uint32_t    s_ring_count = 0;
  * The heartbeat JSON reports both written and suppressed event counts. */
 static FreezeDumpPolicy s_dump_policy = {0};
 static uint32_t s_last_wedge_kind = 0;  /* informational, last detected kind */
+/* Emu-thread consumers (stall recovery) need to know a spin wedge is active
+ * without reaching into the heartbeat thread's ring. */
+int freeze_heartbeat_spin_wedge(void) { return s_last_wedge_kind == 5; }
 static volatile int s_wedge_classification_paused = 0;
 
 void freeze_heartbeat_set_paused(int paused) {

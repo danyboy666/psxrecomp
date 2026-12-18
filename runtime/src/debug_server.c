@@ -6028,6 +6028,44 @@ static const char *cdrom_trace_kind_name(uint8_t kind)
     }
 }
 
+/* cdrom_nudge: manually re-present the last CD COMPLETE INT2 to test the
+ * spin-freeze recovery on a frozen instance without waiting for the
+ * automatic heartbeat-gated nudge. */
+static void handle_cdrom_nudge(int id, const char *json)
+{
+    extern void cdrom_replay_complete_irq(void);
+    (void)json;
+    cdrom_replay_complete_irq();
+    send_ok(id);
+}
+
+/* event_hook on=<0|1>: arm the B0 event/thread-op capture in
+ * debug_server_trace_dispatch (OFF by default because recording every
+ * IRQ-context DeliverEvent floods the ring and starves the poll-based command
+ * path at a freeze). Entries show up in bioscall_dump as synthetic table
+ * 0xB0 entries with the real event index and a0/a1 = class/spec. */
+static void handle_event_hook(int id, const char *json)
+{
+    extern int g_event_hook_armed;
+    int on = json_get_int(json, "on", -1);
+    if (on >= 0) g_event_hook_armed = on ? 1 : 0;
+    send_fmt("{\"id\":%d,\"ok\":true,\"armed\":%d}", id, g_event_hook_armed);
+}
+
+/* cdrom_pause_latency pct=<10..1000>: live A/B for the Pause(0x09) INT2
+ * completion window. 100 = Beetle-derived baseline. Read-only when pct is
+ * omitted. Lets us tune the streamed-file-boundary race without relaunching. */
+static void handle_cdrom_pause_latency(int id, const char *json)
+{
+    extern void cdrom_set_pause_latency_pct(int pct);
+    extern int cdrom_get_pause_latency_pct(void);
+    extern int cdrom_get_last_pause_latency(void);
+    int pct = json_get_int(json, "pct", -1);
+    if (pct >= 0) cdrom_set_pause_latency_pct(pct);
+    send_fmt("{\"id\":%d,\"ok\":true,\"pct\":%d,\"last_latency\":%d}",
+             id, cdrom_get_pause_latency_pct(), cdrom_get_last_pause_latency());
+}
+
 static void handle_cdrom_state(int id, const char *json)
 {
     (void)json;
@@ -16145,6 +16183,9 @@ static const CmdEntry s_commands[] = {
     { "cdrom_command_history_clear", handle_cdrom_command_history_clear },
     { "cdrom_trace_dump",  handle_cdrom_trace_dump },
     { "cdrom_trace_clear", handle_cdrom_trace_clear },
+    { "cdrom_pause_latency", handle_cdrom_pause_latency },
+    { "event_hook",        handle_event_hook },
+    { "cdrom_nudge",       handle_cdrom_nudge },
     { "dma_state",         handle_dma_state },
     { "dma_trace_dump",    handle_dma_trace_dump },
     { "dma_trace_clear",   handle_dma_trace_clear },
@@ -17086,6 +17127,21 @@ void debug_server_poll(void)
      * between calls, the ring is dumped and the runtime aborts. */
     extern void starvation_watchdog_heartbeat(void);
     starvation_watchdog_heartbeat();
+
+    /* Post-battle spin recovery: when the heartbeat classifies a spin_freeze
+     * (wedge 5), re-present the last CD COMPLETE INT2 on a cooldown so the
+     * guest's CD driver gets another DeliverEvent chance. Runs on the emu
+     * thread at this safe point; a healthy game never trips the wedge. */
+    {
+        extern int freeze_heartbeat_spin_wedge(void);
+        extern void cdrom_replay_complete_irq(void);
+        static uint32_t s_nudge_frame = 0;
+        if (freeze_heartbeat_spin_wedge() &&
+            (uint32_t)s_frame_count - s_nudge_frame > 600u) {
+            s_nudge_frame = (uint32_t)s_frame_count;
+            cdrom_replay_complete_irq();
+        }
+    }
 
     if (!s_io_mutex || s_in_command) return;   /* no server, or re-entrant */
 

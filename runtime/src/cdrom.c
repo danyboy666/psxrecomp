@@ -2064,15 +2064,34 @@ static void queue_or_exec_command(uint8_t cmd) {
  * async CD queue never pumping the next file). Hence also NO apply_speed():
  * disc-speed divisors / 'instant' mode must never compress this latency back
  * into the race window. Call BEFORE stop_read_stream()/CDSTAT_READ clear. */
+/* Live A/B knob (debug command cdrom_pause_latency). 100 = the Beetle-derived
+ * latency below. The Pause/INT2 window is a title-specific ordering contract:
+ * DW7's async CD queue can lose the completion at a streamed-file boundary,
+ * so this must be tunable without a rebuild. */
+static int s_pause_latency_pct = 100;
+static int s_last_pause_latency = 0;
+void cdrom_set_pause_latency_pct(int pct) {
+    if (pct < 10) pct = 10;
+    if (pct > 1000) pct = 1000;
+    s_pause_latency_pct = pct;
+}
+int cdrom_get_pause_latency_pct(void) { return s_pause_latency_pct; }
+int cdrom_get_last_pause_latency(void) { return s_last_pause_latency; }
+
 static int pause_complete_delay_cycles(void) {
-    if (!reading && !(stat_reg & (CDSTAT_READ | CDSTAT_PLAY)))
+    if (!reading && !(stat_reg & (CDSTAT_READ | CDSTAT_PLAY))) {
+        s_last_pause_latency = 5000;
         return 5000;
+    }
     int lba = reading ? msf_to_lba(read_min, read_sec, read_sect)
                       : last_sector_lba;
     if (lba < 0) lba = 0;
     int64_t cycles = 1124584 + (int64_t)lba * 42596 / (75 * 60);
     if (!(mode_reg & 0x80))
         cycles *= 2;
+    cycles = cycles * s_pause_latency_pct / 100;
+    if (cycles > 0x7FFFFFFFll) cycles = 0x7FFFFFFFll;
+    s_last_pause_latency = (int)cycles;
     return (int)cycles;
 }
 
@@ -2540,6 +2559,21 @@ static void exec_command(uint8_t cmd) {
     fire_cdrom_irq();
     record_command_history('C', cmd, cmd_params, cmd_param_count);
     cd_bisect_cmd_log("ISSUE", cmd, cmd_params, cmd_param_count);
+}
+
+/* Stall recovery nudge: re-present the last COMPLETE (INT2) result. The
+ * post-battle spin is a guest CD driver waiting on a completion event that
+ * never becomes READY even though INT2 was delivered and acked. Re-raising
+ * INT2 gives the BIOS CD interrupt handler another chance to DeliverEvent
+ * and wake the async queue. Called ONLY from the emu-thread debug safe point,
+ * and only while a spin-freeze wedge is active (or by explicit cdrom_nudge);
+ * never during normal play, so healthy behaviour is untouched. */
+void cdrom_replay_complete_irq(void) {
+    if (reading || pending.pending || irq_flag != 0) return;
+    response_push(stat_reg);
+    set_irq(CDIRQ_COMPLETE);
+    fire_cdrom_irq();
+    cd_bisect_cmd_log("NUDGE", 0x09, NULL, 0);
 }
 
 static void process_pending(uint32_t cycles) {
