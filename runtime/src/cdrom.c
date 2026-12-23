@@ -2116,6 +2116,10 @@ static void exec_command(uint8_t cmd) {
     }
 #endif
     trace_cdrom('C', 0, cmd, 0);
+    /* Flush the CD-DMA log's final burst before the guest issues a command:
+     * no further CD DMA may arrive (wedge), and the buffered burst would
+     * otherwise never reach the file. No-op unless PSX_CD_DMA_LOG is set. */
+    cd_dma_log_flush();
     /* ENQUEUE: a CD command was issued (aux = command byte). */
     event_ring_record_aux(EV_ENQ, (uint8_t)SRC_CD_CMD, (uint32_t)cmd);
     /* A new command CANCELS the previous command's outstanding second

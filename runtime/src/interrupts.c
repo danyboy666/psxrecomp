@@ -752,6 +752,15 @@ static int same_guest_pc(uint32_t a, uint32_t b) {
     return (((a ^ b) & 0x1FFFFFFFu) == 0);
 }
 
+/* Diagnostics only: the deferred-ChangeThread state, read by the debug
+ * server's freeze_check so a wedged guest can be inspected for a switch
+ * that was deferred and never honored (pending stays 1 forever). */
+void psx_defer_switch_state(int *pending, uint32_t *from, uint32_t *target) {
+    if (pending) *pending = s_defer_switch_pending;
+    if (from)    *from    = s_defer_switch_from;
+    if (target)  *target  = s_defer_switch_target;
+}
+
 int psx_get_in_exception(void) { return in_exception; }
 
 /* Co-sim (COSIM_ORACLE.md): fold the GENUINE guest-timing interrupt statics into the
@@ -1947,6 +1956,8 @@ irq_deliver_eval:
         else if (psx_netplay_active() || psx_selfcheck_enabled())
             s_str_mode = 3; /* netplay/selfcheck: TCB-stable always restore */
         else
+            /* DW7 test of mode 2 (PC match AND kernel TCB equality) did NOT
+             * fix the freeze; reverted to the offline default 1. */
             s_str_mode = 1;
     }
     extern uint32_t psx_read_word(uint32_t addr);   /* memory.c (plain RAM read) */

@@ -191,6 +191,10 @@ typedef struct {
 } DMAGpuHoldStats;
 void dma_debug_get_gpu_hold(DMAGpuHoldStats *out_stats,
                             const DMAGpuHoldEntry **out_ring);
+/* Flush the PSX_CD_DMA_LOG burst buffer (dma.c). Called at transfer
+ * completion and when the guest issues a CD command, so the last burst
+ * before a wedge is not lost. No-op when the log is off. */
+void cd_dma_log_flush(void);
 
 #ifdef __cplusplus
 }

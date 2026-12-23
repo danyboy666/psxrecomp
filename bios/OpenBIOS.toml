@@ -112,11 +112,14 @@ resume    = "none"              # 0x8017EAA0 (_patch_card payload)
 # and a range there would only widen what the verifier stops checking.
 
 # HLE anchors: only the boot-skip anchor is exported. deliver_event_ret is
-# deliberately ABSENT (0) until the B0 event services are validated against
-# this kernel's EvCB behavior (they are believed compatible — OpenBIOS
-# reimplements the documented kernel ABI, EvCB anchor 0x120/0x124, TCB
-# 0x108/0x110 — but believed is not verified). Absent = the kernel-call HLE
-# tier is STRUCTURALLY UNAVAILABLE here and config/env cannot force it on.
+# ABSENT (0) again: it was briefly exported as 0x800026D4 (the instruction
+# after DeliverEvent's callback jalr, 0xBFC206A0 -> link 0x000026D4) to test
+# whether the OpenBIOS event path was the DW7 freeze differentiator. Result
+# (2026-12-21): OpenBIOS with the HLE kernel-call tier ACTIVE still wedged
+# with the identical signature, so the difference lies in the OpenBIOS
+# kernel image itself, not in the event HLE tier. Reverted to keep this
+# image's validated configuration. Set deliver_event_ret to 0x800026D4 to
+# re-run that experiment.
 #
 # That refusal is scoped to kernel calls ONLY. The boot-skip is a separate axis
 # gated on shell_entry_phys alone and works under pure LLE, so `bios_hle` (and

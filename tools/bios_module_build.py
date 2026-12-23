@@ -121,6 +121,19 @@ def compile_module(sources: list[str], out: str, include_dirs: list[str],
                    stem: str, flavor: int, compiler: str, gcc: str, tcc: str) -> bool:
     defines = MODULE_DEFINES + [f"-DPSX_OVERLAY_FLAVOR={int(flavor)}",
                                 f"-DPSX_BIOS_MODULE_STEM={stem}"]
+    # overlay_api.h picks up overlay_codegen_hash.h through __has_include, which
+    # tcc does not implement - the module would then self-report codegen_hash 0
+    # and the runtime rejects it as "BIOS Not Prepared". Pass the hash that the
+    # include dir carries explicitly so every compiler agrees with the host.
+    for d in include_dirs:
+        hdr = os.path.join(d, "overlay_codegen_hash.h")
+        if not os.path.isfile(hdr):
+            continue
+        with open(hdr, encoding="utf-8", errors="replace") as f:
+            m = re.search(r"#\s*define\s+PSX_OVERLAY_CODEGEN_HASH\s+(0[xX][0-9A-Fa-f]+)", f.read())
+        if m:
+            defines.append("-DPSX_OVERLAY_CODEGEN_HASH=%su" % m.group(1))
+        break
     if int(flavor) & 2:
         defines.append("-DPSX_PGXP=1")
     if compiler == "tcc":

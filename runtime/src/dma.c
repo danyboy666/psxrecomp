@@ -32,6 +32,58 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+/* PSX_CD_DMA_LOG: append one line per CD-DMA burst - "lba addr words crc32"
+ * - for destinations in RAM above the interrupt vectors. Diagnostic only;
+ * off unless the env var is set. The socket-visible DMA history ring keeps
+ * only 256 entries, so bursts from overlay/shell loads are otherwise
+ * unobservable after the fact. Per-word fprintf would perturb the timing
+ * being investigated, hence the buffered per-burst line with a CRC. */
+static uint32_t cd_log_crc = 0xFFFFFFFFu;
+static uint32_t cd_log_lba, cd_log_start, cd_log_words;
+static uint64_t cd_log_cycle;
+
+static uint32_t cd_log_crc_word(uint32_t w) {
+    cd_log_crc ^= w;
+    for (int k = 0; k < 32; k++)
+        cd_log_crc = (cd_log_crc >> 1) ^ (0xEDB88320u & (0u - (cd_log_crc & 1u)));
+    return cd_log_crc;
+}
+
+/* Also called at transfer completion and when the guest issues a CD command
+ * (cdrom.c), so the last burst before a wedge reaches the file even though no
+ * further burst would ever flush it. */
+void cd_dma_log_flush(void)
+{
+    static FILE *s_f;
+    if (!s_f) s_f = fopen("cd_dma_words.log", "w");   /* one file per launch */
+    if (s_f && cd_log_words >= 64u) {                  /* skip 3-word noise bursts */
+        fprintf(s_f, "%u %06X %u %08X %llu\n", (unsigned)cd_log_lba,
+                (unsigned)cd_log_start, (unsigned)cd_log_words,
+                (unsigned)(~cd_log_crc), (unsigned long long)cd_log_cycle);
+        fflush(s_f);
+    }
+    cd_log_words = 0;
+    cd_log_crc = 0xFFFFFFFFu;
+}
+
+static void cd_dma_word_log(uint32_t lba, uint32_t addr, uint32_t word)
+{
+    static int s_on = -1;
+    if (s_on < 0) s_on = getenv("PSX_CD_DMA_LOG") != NULL;
+    if (!s_on) return;
+    if (addr < 0x00010000u || addr >= 0x001C0000u) return;
+    if (cd_log_words == 0) {
+        cd_log_lba = lba; cd_log_start = addr;
+        cd_log_cycle = psx_get_cycle_count();
+    } else if (lba != cd_log_lba || addr != cd_log_start + cd_log_words * 4u) {
+        cd_dma_log_flush();
+        cd_log_lba = lba; cd_log_start = addr;
+        cd_log_cycle = psx_get_cycle_count();
+    }
+    cd_log_crc_word(word);
+    cd_log_words++;
+}
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -545,8 +597,10 @@ int dma_host_cdrom_write(uint32_t dest, const uint8_t *src, uint32_t bytes, int 
         memcpy(&word, src + i, 4);
         g_dma_cur_madr = addr + i;
         psx_write_word(addr + i, word);
+        cd_dma_word_log(lba >= 0 ? (uint32_t)lba : 0u, addr + i, word);
     }
     dirty_ram_mark_executable_range(addr, bytes);
+    cd_dma_log_flush();
     if (capture) {
         if (lba >= 0) cd_dma_log_push(lba, addr, bytes);
         extern uint8_t *memory_get_ram_ptr(void);
@@ -1311,6 +1365,7 @@ void dma_advance(uint32_t cycles) {
                 g_dma_cur_madr = addr;
                 psx_write_word(addr, word);
                 record_cdrom_dma_word(word);
+                cd_dma_word_log((uint32_t)cdrom_get_delivered_lba(), addr, word);
                 dirty_ram_mark_executable_range(addr, 4);
                 addr = DMA_RAM_ADDR((addr + addr_step));
                 a->remaining_words--;
@@ -1322,6 +1377,7 @@ void dma_advance(uint32_t cycles) {
                 a->cycles_accum -= moved * DMA_CDROM_CYCLES_PER_WORD;
                 channels[3].madr = addr;
                 if (a->remaining_words == 0) {
+                    cd_dma_log_flush();   /* final burst reaches the file */
                     finish_async_cdrom_transfer(addr);
                 }
             }

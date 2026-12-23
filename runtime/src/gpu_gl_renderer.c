@@ -76,6 +76,7 @@
 #include "host_overlay.h"
 #include "gpu.h"
 #include "gpu_render.h"
+#include "ws_margin_diag.h"
 #include "gl_scale_limits.h"
 #include "gpu_sw_renderer.h"
 #include "gpu_gl_renderer.h"
@@ -4454,6 +4455,41 @@ static void ws_dbg_rect(int owner, int fmn, int gate, int mirror) {
     fclose(f);
 }
 
+/* [widescreen][diag] Margin/overlay path counters + one-shot wsdbg.log trace.
+ * Atomic because gpu.c (emulation thread) and the GL replay (render thread)
+ * both call ws_margin_diag_note(). Read with ws_margin_diag. */
+static const char *const s_ws_md_name[WS_MD_N] = {
+    "clear_all", "clear_all_mmx6", "wide_clear", "wide_clear_skip",
+    "wide_clear_margins", "overlay", "overlay_direct", "gpu_fill",
+    "gpu_fill_full", "snap_save", "snap_refill", "refill_skip_canon",
+    "refill_skip_recent", "refill_skip_invalid"
+};
+static uint64_t s_ws_md[WS_MD_N];
+static uint64_t s_ws_md_seen = 0;
+void ws_margin_diag_note(int ev, int a, int b) {
+    if (ev < 0 || ev >= WS_MD_N) return;
+    __atomic_fetch_add(&s_ws_md[ev], 1, __ATOMIC_RELAXED);
+    uint64_t bit = 1ull << ev;
+    if (__atomic_fetch_or(&s_ws_md_seen, bit, __ATOMIC_RELAXED) & bit) return;
+    FILE *f = fopen("wsdbg.log", "a");
+    if (!f) return;
+    fprintf(f, "margin ev=%s frame=%u a=%d b=%d\n",
+            s_ws_md_name[ev], (unsigned)s_frame_count, a, b);
+    fclose(f);
+}
+uint64_t ws_margin_diag_get(int ev) {
+    return (ev >= 0 && ev < WS_MD_N) ?
+        __atomic_load_n(&s_ws_md[ev], __ATOMIC_RELAXED) : 0;
+}
+const char *ws_margin_diag_name(int ev) {
+    return (ev >= 0 && ev < WS_MD_N) ? s_ws_md_name[ev] : "?";
+}
+int ws_margin_diag_count(void) { return WS_MD_N; }
+void ws_margin_diag_reset(void) {
+    for (int i = 0; i < WS_MD_N; i++)
+        __atomic_store_n(&s_ws_md[i], 0, __ATOMIC_RELAXED);
+}
+
 static int mirror_flat_batch_center_only(int nverts) {
     if (!wide_center_is_canonical() || nverts <= 0) return 0;
     float flo = s_fb[0], fhi = s_fb[0];
@@ -5451,6 +5487,7 @@ static void gpu_textured_triangle(const int *xs, const int *ys,
  * clip. Caller stays inside
  * hr_begin/hr_end. */
 static void wide_flat_rect_direct(int wx, int y, int ww, int h, uint16_t c, int semi) {
+    ws_margin_diag_note(WS_MD_OVERLAY_DIRECT, ww, semi);
     if (ww <= 0 || h <= 0) return;
     float r = ((c & 0x1F) << 3) / 255.0f;
     float g = (((c >> 5) & 0x1F) << 3) / 255.0f;
@@ -5502,6 +5539,7 @@ static void gpu_flat_rect(int x,int y,int w,int h,uint16_t c,int semi) {
         int lx = x - g_wide_cur_base, rx = x + w - g_wide_cur_base;
         overlay = (native_w > 0 && lx <= 0 && rx >= native_w);
     }
+    if (overlay) ws_margin_diag_note(WS_MD_OVERLAY, x, w);
     if (overlay) {
         flush_line_batch();  /* queued lines mirror as they arrived */
         /* Earlier world geometry still needs its ordinary wide mirror. Drain
@@ -5568,6 +5606,13 @@ static void fill_segment(int x, int y, int w, int h, float r, float g, float b) 
 }
 
 static void gpu_fill(int x,int y,int w,int h,uint16_t c) {
+    ws_margin_diag_note(WS_MD_GPU_FILL, x, w);
+    {
+        int nw = g_wide_w - 2 * g_wide_off;
+        int lx = x - g_wide_cur_base, rx = x + w - g_wide_cur_base;
+        if (g_wide_cur && nw > 0 && lx <= 0 && rx >= nw)
+            ws_margin_diag_note(WS_MD_GPU_FILL_FULL, x, c);
+    }
     if (w <= 0 || h <= 0) return;
     flush_flat_batch();
     flush_tex_batch();
@@ -7683,6 +7728,7 @@ static void glb_wide_clear(int base_x, int y, int h, uint16_t color) {
 /* Clear only the two synthetic reveal strips, preserving the centred canonical
  * framebuffer. This is an opt-in transition cleanup driven by gpu.c. */
 static void glb_wide_clear_margins(int base_x, int y, int h, uint16_t color, int sides) {
+    ws_margin_diag_note(WS_MD_WIDE_CLEAR_MARGINS, base_x, color);
     if (!s_raster_ok || s_ws_ablate == 1 || g_wide_off <= 0) return;
     double t0 = cw_ms(); s_cw_wide_clears++;
     flush_flat_batch();
@@ -11004,6 +11050,7 @@ static void margin_snapshot_free(void) {
 }
 
 static void margin_snapshot_save(GLuint src_fbo, int srcS) {
+    ws_margin_diag_note(WS_MD_SNAP_SAVE, srcS, s_msnap_valid);
     if (!p_glBlitFramebuffer || !src_fbo || g_wide_w <= 0 || g_wide_off <= 0) return;
     if (!s_msnap_fbo || s_msnap_scale != srcS) {
         margin_snapshot_free();
@@ -11080,9 +11127,16 @@ static int present_wide_fbo_impl(int disp_x, int disp_y, int disp_h, int linear)
      * itself received a real 3D draw recently: its sides are already correct.
      * Only hidden-work-buffer scenes (dialogue/menu/battle intro) need the
      * copy, and they need it one frame late (see s_msnap). */
+    if (!wide_center_is_canonical())
+        ws_margin_diag_note(WS_MD_REFILL_SKIP_CANON, (int)disp_x, 0);
+    else if (psx_ws_scene_recent((uint32_t)disp_x))
+        ws_margin_diag_note(WS_MD_REFILL_SKIP_RECENT, (int)disp_x, 0);
+    else if (!s_msnap_valid || !s_msnap_fbo)
+        ws_margin_diag_note(WS_MD_REFILL_SKIP_INVALID, (int)disp_x, s_msnap_valid);
     if (g_wide_w > 0 && wide_center_is_canonical() &&
         !psx_ws_scene_recent((uint32_t)disp_x) &&
         s_msnap_valid && s_msnap_fbo) {
+        ws_margin_diag_note(WS_MD_SNAP_REFILL, (int)disp_x, s_msnap_scale);
         wide_copy_margins_from_scaled(s_msnap_fbo, s_msnap_scale, fbo,
                                       wide_as > 0 ? wide_as : s_out_scale);
     }

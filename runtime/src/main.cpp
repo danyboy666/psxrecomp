@@ -9356,6 +9356,16 @@ static void shortcut_build_rows(int page)
 #endif
         }
         rows[n++] = { "PERFORMANCE...",      NULL, PSM_ACT_PAGE_PERF, 1 };
+        {
+            /* BIOS switch: cycles OpenBIOS <-> a retail dump found near the
+             * exe. Takes effect on the next launch (the kernel is chosen at
+             * boot), so the row says so. */
+            static char biosval[40];
+            const auto cur = read_cached_path(nullptr, "bios.cfg");
+            std::snprintf(biosval, sizeof(biosval), "%s",
+                          cur.empty() ? "OPENBIOS" : "RETAIL (SONY)");
+            rows[n++] = { "BIOS (RESTART)", biosval, PSM_ACT_BIOS, 1 };
+        }
         rows[n++] = { "QUIT TO DESKTOP", NULL, PSM_ACT_QUIT, 1 };
         rows[n++] = { "RESUME GAME", NULL, PSM_ACT_BACK, 1 };
         psx_shortcut_menu_set_page_tag("60 FPS");
@@ -9788,6 +9798,26 @@ static void shortcut_menu_activate(void)
         load_disc_image();
         shortcut_build_rows(PSM_PAGE_GAME);
         break;
+    case PSM_ACT_BIOS: {
+        /* Toggle OpenBIOS <-> retail dump in the bios.cfg sidecar. The kernel
+         * is chosen at boot, so this only takes effect after a restart. */
+        const auto cur = read_cached_path(nullptr, "bios.cfg");
+        if (!cur.empty()) {
+            write_cached_path(nullptr, "bios.cfg", std::filesystem::path());
+            psx_shortcut_menu_set_hint("BIOS: OPENBIOS - RESTART THE GAME TO APPLY");
+        } else {
+            const auto dump = discover_retail_bios_near(nullptr);
+            if (dump.empty()) {
+                psx_shortcut_menu_set_hint(
+                    "NO RETAIL BIOS FOUND - PUT SCPH1001.BIN IN THE GAME FOLDER");
+            } else {
+                write_cached_path(nullptr, "bios.cfg", dump);
+                psx_shortcut_menu_set_hint("BIOS: RETAIL (SONY) - RESTART THE GAME TO APPLY");
+            }
+        }
+        shortcut_build_rows(PSM_PAGE_GAME);
+        break;
+    }
     case PSM_ACT_QUIT:
         shortcut_menu_close();
         psx_crash_trace_set_exit_origin("menu_quit");

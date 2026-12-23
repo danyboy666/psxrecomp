@@ -2811,6 +2811,19 @@ void debug_server_trace_dispatch(uint32_t func_addr) {
             int evi = -1;
             switch (vphys) {
                 case 0x1B44u: evi = 0x07; break; /* DeliverEvent(class,spec) */
+                /* OpenBIOS (this project's bundled BIOS) recompiled-kernel
+                 * dispatch keys, from recompiler/seeds/openbios_elf_seeds.json:
+                 * deliverEvent 0xBFC205E4 -> ramtext 0x2610, and the ROM
+                 * event services at 0x1FC05xxx. The retail-SCPH1001 keys
+                 * above never match OpenBIOS, so the event ring stayed empty
+                 * on the very build that wedges at the CD Pause boundary. */
+                case 0x2610u:       evi = 0x07; break; /* deliverEvent */
+                case 0x1FC05648u:   evi = 0x08; break; /* openEvent */
+                case 0x1FC05724u:   evi = 0x09; break; /* closeEvent */
+                case 0x1FC0578Cu:   evi = 0x0A; break; /* waitEvent */
+                case 0x1FC0574Cu:   evi = 0x0B; break; /* testEvent */
+                case 0x1FC056B4u:   evi = 0x0C; break; /* enableEvent */
+                case 0x1FC056ECu:   evi = 0x0D; break; /* disableEvent */
                 case 0x1D8Cu: evi = 0x08; break; /* OpenEvent(class,spec,mode,func) */
                 case 0x1E1Cu: evi = 0x09; break; /* CloseEvent(event) */
                 case 0x1E44u: evi = 0x0A; break; /* WaitEvent(event) */
@@ -6050,6 +6063,29 @@ static void handle_event_hook(int id, const char *json)
     int on = json_get_int(json, "on", -1);
     if (on >= 0) g_event_hook_armed = on ? 1 : 0;
     send_fmt("{\"id\":%d,\"ok\":true,\"armed\":%d}", id, g_event_hook_armed);
+}
+
+/* ws_margin_diag [reset=1]: dump the read-only reveal-margin / overlay path
+ * counters (ws_margin_diag.h). Used to see exactly which path blacked the
+ * margins or missed a canonical full-screen flash. */
+static void handle_ws_margin_diag(int id, const char *json)
+{
+    extern int ws_margin_diag_count(void);
+    extern uint64_t ws_margin_diag_get(int ev);
+    extern const char *ws_margin_diag_name(int ev);
+    extern void ws_margin_diag_reset(void);
+    if (json_get_int(json, "reset", 0)) ws_margin_diag_reset();
+    int n = ws_margin_diag_count();
+    char buf[2048];
+    int pos = snprintf(buf, sizeof buf,
+        "{\"id\":%d,\"ok\":true,\"frame\":%u,\"counters\":{",
+        id, (unsigned)s_frame_count);
+    for (int i = 0; i < n && pos < (int)sizeof buf - 160; i++)
+        pos += snprintf(buf + pos, sizeof buf - pos, "%s\"%s\":%llu",
+                        i ? "," : "", ws_margin_diag_name(i),
+                        (unsigned long long)ws_margin_diag_get(i));
+    snprintf(buf + pos, sizeof buf - pos, "}}");
+    send_line(buf);
 }
 
 /* cdrom_pause_latency pct=<10..1000>: live A/B for the Pause(0x09) INT2
@@ -12253,6 +12289,9 @@ static void handle_freeze_check(int id, const char *json)
     extern uint32_t g_sentinel_reach_async;
     extern uint64_t g_nestgate_depth, g_nestgate_rfepend,
                     g_nestgate_escreason, g_nestgate_iec;
+    extern void psx_defer_switch_state(int *pending, uint32_t *from, uint32_t *target);
+    int defer_pending = 0; uint32_t defer_from = 0, defer_target = 0;
+    psx_defer_switch_state(&defer_pending, &defer_from, &defer_target);
 
     /* Top-K fn_entry histogram over the last `window` slots. */
     typedef struct { uint32_t func; uint32_t count; } HistBucket;
@@ -12377,6 +12416,9 @@ static void handle_freeze_check(int id, const char *json)
                     "\"nestgate_rfepend\":%llu,"
                     "\"nestgate_escreason\":%llu,"
                     "\"nestgate_iec\":%llu,"
+                    "\"defer_switch_pending\":%d,"
+                    "\"defer_switch_from\":\"0x%08X\","
+                    "\"defer_switch_target\":\"0x%08X\","
                     "\"hist\":[",
                     id,
                     g_debug_current_func_addr,
@@ -12439,7 +12481,8 @@ static void handle_freeze_check(int id, const char *json)
                     (unsigned long long)g_nestgate_depth,
                     (unsigned long long)g_nestgate_rfepend,
                     (unsigned long long)g_nestgate_escreason,
-                    (unsigned long long)g_nestgate_iec);
+                    (unsigned long long)g_nestgate_iec,
+                    defer_pending, defer_from, defer_target);
     for (int i = 0; i < hist_n && pos < sizeof(buf) - 64; i++) {
         pos += snprintf(buf + pos, sizeof(buf) - pos,
                         "%s{\"func\":\"0x%08X\",\"count\":%u}",
@@ -16186,6 +16229,7 @@ static const CmdEntry s_commands[] = {
     { "cdrom_pause_latency", handle_cdrom_pause_latency },
     { "event_hook",        handle_event_hook },
     { "cdrom_nudge",       handle_cdrom_nudge },
+    { "ws_margin_diag",    handle_ws_margin_diag },
     { "dma_state",         handle_dma_state },
     { "dma_trace_dump",    handle_dma_trace_dump },
     { "dma_trace_clear",   handle_dma_trace_clear },
