@@ -2534,6 +2534,144 @@ def load_dispatch_preamble(runtime_include: str) -> str:
             f"runtime/include. Without it no shard can be compiled.")
     return DISPATCH_PREAMBLE
 
+_WS_SXY_CULL_HELPER = r'''
+#ifndef PSX_WS_SXY_CULL_HELPER
+#define PSX_WS_SXY_CULL_HELPER
+extern int psx_ws_x_margin(void);
+/* Margin-aware replacement for the overlay-resident 0xFF00FF00 SXY screen
+ * reject (same idiom as the main-EXE wide-margin keep sites). At margin <= 0
+ * the generated condition keeps the exact vanilla branch; while wide it culls
+ * only when every vertex is outside X [-margin, 255+margin] or Y [0, 255]. */
+static inline int psx_ws_sxy_all_offscreen(const uint32_t *sxy, int n, int margin) {
+    int all_left = 1, all_right = 1, all_top = 1, all_bottom = 1;
+    const int xmin = -margin;
+    const int xmax = 255 + margin;
+    int i;
+    for (i = 0; i < n; i++) {
+        const int sx = (int)(int16_t)(sxy[i] & 0xFFFFu);
+        const int sy = (int)(int16_t)(sxy[i] >> 16);
+        if (sx >= xmin) all_left = 0;
+        if (sx <= xmax) all_right = 0;
+        if (sy >= 0) all_top = 0;
+        if (sy <= 255) all_bottom = 0;
+    }
+    return all_left || all_right || all_top || all_bottom;
+}
+static inline int psx_ws_sxy_cull3(CPUState *cpu, uint32_t base, int o0, int o1, int o2, int margin) {
+    uint32_t sxy[3];
+    sxy[0] = cpu->read_word(base + (uint32_t)o0);
+    sxy[1] = cpu->read_word(base + (uint32_t)o1);
+    sxy[2] = cpu->read_word(base + (uint32_t)o2);
+    return psx_ws_sxy_all_offscreen(sxy, 3, margin);
+}
+static inline int psx_ws_sxy_cull4(CPUState *cpu, uint32_t base, int o0, int o1, int o2, int o3, int margin) {
+    uint32_t sxy[4];
+    sxy[0] = cpu->read_word(base + (uint32_t)o0);
+    sxy[1] = cpu->read_word(base + (uint32_t)o1);
+    sxy[2] = cpu->read_word(base + (uint32_t)o2);
+    sxy[3] = cpu->read_word(base + (uint32_t)o3);
+    return psx_ws_sxy_all_offscreen(sxy, 4, margin);
+}
+#endif
+'''
+
+_WS_BC_RE = re.compile(
+    r'^(\s*)int (_bc_[0-9A-Fa-f]{8}) = \(cpu->gpr\[(\d+)\] != cpu->gpr\[0\]\);')
+_WS_LOAD_RE = re.compile(
+    r'cpu->gpr\[(\d+)\] = psx_cyc_load_word\(cpu, (cpu->gpr\[\d+\](?: \+ \d+)?), (\d+), (0x[0-9A-Fa-f]+)u\)')
+_WS_AND_RE = re.compile(
+    r'cpu->gpr\[(\d+)\] = cpu->gpr\[(\d+)\] & cpu->gpr\[(\d+)\];')
+_WS_MASK_LUI_RE = re.compile(r'cpu->gpr\[(\d+)\] = 0xFF00 << 16;')
+_WS_MASK_ORI_RE = re.compile(r'cpu->gpr\[(\d+)\] = cpu->gpr\[(\d+)\] \| 0xFF00;')
+_WS_ANY_WRITE_RE = re.compile(r'cpu->gpr\[(\d+)\] = ')
+
+
+def patch_ws_sxy_culls(src: str) -> str:
+    """Rewrite overlay 0xFF00FF00 SXY screen rejects to the margin-aware form.
+
+    Generated overlay code has no main-EXE wide-margin keep patch, so ruins /
+    castle tile renderers still cull at the 4:3 edge. Match the generated
+    branch whose tested GPR is the AND of 3/4 stack SXY loads and the
+    0xFF00FF00 mask, then emit the exact same precise widened-view test used in
+    the main EXE. Identity at margin 0 via the `<= 0` short-circuit.
+    """
+    lines = src.splitlines(keepends=True)
+    patched = 0
+    for i, line in enumerate(lines):
+        m = _WS_BC_RE.match(line)
+        if not m:
+            continue
+        target = int(m.group(3))
+        env = {}
+        start = max(0, i - 180)
+        for j in range(start, i):
+            l = lines[j]
+            lm = _WS_LOAD_RE.search(l)
+            if lm:
+                env[int(lm.group(1))] = ('load', lm.group(2), j)
+                continue
+            am = _WS_AND_RE.search(l)
+            if am:
+                dst, a, b = map(int, am.groups())
+                env[dst] = ('and', env.get(a, ('unk',)), env.get(b, ('unk',)))
+                continue
+            if _WS_MASK_LUI_RE.search(l):
+                env[int(_WS_MASK_LUI_RE.search(l).group(1))] = ('mask',)
+                continue
+            om = _WS_MASK_ORI_RE.search(l)
+            if om:
+                dst, src_reg = map(int, om.groups())
+                env[dst] = ('mask',) if env.get(src_reg, ('unk',))[0] == 'mask' else ('unk',)
+                continue
+            wm = _WS_ANY_WRITE_RE.search(l)
+            if wm:
+                env[int(wm.group(1))] = ('unk',)
+
+        leaves = []
+        def collect(e):
+            if e[0] == 'load':
+                leaves.append(e)
+            elif e[0] == 'and':
+                collect(e[1])
+                collect(e[2])
+            else:
+                leaves.append(e)
+        collect(env.get(target, ('unk',)))
+        loads = [x for x in leaves if x[0] == 'load']
+        masks = [x for x in leaves if x[0] == 'mask']
+        unks = [x for x in leaves if x[0] == 'unk']
+        if unks or not masks or len(loads) not in (3, 4):
+            continue
+        base_reg = None
+        offsets = []
+        ok = True
+        for lf in loads:
+            em = re.fullmatch(r'cpu->gpr\[(\d+)\](?: \+ (\d+))?', lf[1])
+            if not em:
+                ok = False
+                break
+            if base_reg is None:
+                base_reg = em.group(1)
+            elif base_reg != em.group(1):
+                ok = False
+                break
+            offsets.append(int(em.group(2) or 0))
+        if not ok:
+            continue
+        old_cond = f'(cpu->gpr[{target}] != cpu->gpr[0])'
+        args = ', '.join(str(o) for o in offsets)
+        new_cond = (f'(cpu->gpr[{target}] != cpu->gpr[0]) && '
+                    f'(psx_ws_x_margin() <= 0 || psx_ws_sxy_cull{len(loads)}'
+                    f'(cpu, cpu->gpr[{base_reg}], {args}, psx_ws_x_margin()))')
+        if old_cond not in line:
+            continue
+        lines[i] = line.replace(old_cond, new_cond, 1)
+        patched += 1
+    if not patched:
+        return src
+    return ''.join(lines)
+
+
 def patch_generated_c(src: str, load_addr: int, size: int) -> str:
     """
     Post-process psxrecomp-game's _full.c output for standalone DLL compilation:
@@ -2557,9 +2695,10 @@ def patch_generated_c(src: str, load_addr: int, size: int) -> str:
     for m in re.finditer(r'^#include\s+[<"].*[>"]\s*$', src, re.MULTILINE):
         last_inc = m.end()
     if last_inc == -1:
-        src = DISPATCH_PREAMBLE + src
+        src = DISPATCH_PREAMBLE + _WS_SXY_CULL_HELPER + src
     else:
-        src = src[:last_inc] + '\n' + DISPATCH_PREAMBLE + src[last_inc:]
+        src = (src[:last_inc] + '\n' + DISPATCH_PREAMBLE + _WS_SXY_CULL_HELPER
+               + src[last_inc:])
 
     # 2. Remove out-of-range forward declarations
     def drop_extern(m):
@@ -2591,6 +2730,7 @@ def patch_generated_c(src: str, load_addr: int, size: int) -> str:
         )
     src = re.sub(r'^void func_([0-9A-Fa-f]{8})\(CPUState\* cpu\)$',
                  add_export, src, flags=re.MULTILINE)
+    src = patch_ws_sxy_culls(src)
 
     return src
 
@@ -2627,9 +2767,10 @@ def patch_generated_c_static(src: str, load_addr: int, size: int) -> tuple:
     for m in re.finditer(r'^#include\s+[<"].*[>"]\s*$', src, re.MULTILINE):
         last_inc = m.end()
     if last_inc == -1:
-        src = STATIC_PREAMBLE + src
+        src = STATIC_PREAMBLE + _WS_SXY_CULL_HELPER + src
     else:
-        src = src[:last_inc] + '\n' + STATIC_PREAMBLE + src[last_inc:]
+        src = (src[:last_inc] + '\n' + STATIC_PREAMBLE + _WS_SXY_CULL_HELPER
+               + src[last_inc:])
 
     # 2. Remove out-of-range forward declarations
     def drop_extern(m):
@@ -2657,6 +2798,7 @@ def patch_generated_c_static(src: str, load_addr: int, size: int) -> tuple:
         return m.group(0)
     src = re.sub(r'^void func_([0-9A-Fa-f]{8})\(CPUState\* cpu\)$',
                  collect_fn, src, flags=re.MULTILINE)
+    src = patch_ws_sxy_culls(src)
 
     return src, sorted(func_virt_addrs)
 
