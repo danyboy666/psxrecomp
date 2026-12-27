@@ -316,6 +316,9 @@ int  gpu_ws_present_native_43(void);
 /* Per-side X cull-margin (screen/world units) emitted into the game's draw-
  * cull immediates by the recompiler ([widescreen.cull]); 0 unless stretching. */
 int  psx_ws_x_margin(void);
+/* Widened-view reject over four/three SXY words stored at base+offsets. */
+int  psx_ws_sxy_cull3(uint32_t base, int o0, int o1, int o2, int margin);
+int  psx_ws_sxy_cull4(uint32_t base, int o0, int o1, int o2, int o3, int margin);
 /* Aspect the native-wide surface is authored for (wide blit letterbox). */
 int  gpu_ws_aspect_num(void);
 int  gpu_ws_aspect_den(void);

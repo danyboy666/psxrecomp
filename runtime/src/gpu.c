@@ -1721,6 +1721,52 @@ int psx_ws_x_margin(void) {
            + ws_cull_guard_pixels;
 }
 
+/* Margin-aware replacement for the 0xFF00FF00 SXY screen reject emitted by the
+ * generated quad/triangle "ws wide-margin keep" sites. Only called while
+ * margin > 0 (at 4:3 / 16:9 STRETCH the generated code keeps the exact vanilla
+ * predicate). The caller's four/three SXY words (packed sx=low16, sy=high16)
+ * are still in its stack frame or source array; cull only when every vertex is
+ * outside one side of the widened viewport (X widened by margin, Y unchanged).
+ * Unlike the blanket branch bypass this keeps real margin geometry without
+ * flooding the shared packet arena with fully off-screen quads. */
+static int ws_sxy_all_offscreen(const uint32_t *sxy, int n, int margin) {
+    int all_left = 1, all_right = 1, all_top = 1, all_bottom = 1;
+    const int xmin = -margin;
+    const int xmax = 255 + margin;
+    for (int i = 0; i < n; i++) {
+        const int sx = (int)(int16_t)(sxy[i] & 0xFFFFu);
+        const int sy = (int)(int16_t)(sxy[i] >> 16);
+        if (sx >= xmin) all_left = 0;
+        if (sx <= xmax) all_right = 0;
+        if (sy >= 0) all_top = 0;
+        if (sy <= 255) all_bottom = 0;
+    }
+    return all_left || all_right || all_top || all_bottom;
+}
+static uint32_t ws_peek_sxy_word(uint32_t addr) {
+    uint32_t v = 0;
+    /* Side-effect-free read: do not feed lockstep/read-hook accounting. A
+     * failed peek yields (0,0), which fails every off-screen side test and
+     * conservatively keeps the primitive. */
+    (void)psx_peek_word(addr, &v);
+    return v;
+}
+int psx_ws_sxy_cull3(uint32_t base, int o0, int o1, int o2, int margin) {
+    uint32_t sxy[3];
+    sxy[0] = ws_peek_sxy_word(base + (uint32_t)o0);
+    sxy[1] = ws_peek_sxy_word(base + (uint32_t)o1);
+    sxy[2] = ws_peek_sxy_word(base + (uint32_t)o2);
+    return ws_sxy_all_offscreen(sxy, 3, margin);
+}
+int psx_ws_sxy_cull4(uint32_t base, int o0, int o1, int o2, int o3, int margin) {
+    uint32_t sxy[4];
+    sxy[0] = ws_peek_sxy_word(base + (uint32_t)o0);
+    sxy[1] = ws_peek_sxy_word(base + (uint32_t)o1);
+    sxy[2] = ws_peek_sxy_word(base + (uint32_t)o2);
+    sxy[3] = ws_peek_sxy_word(base + (uint32_t)o3);
+    return ws_sxy_all_offscreen(sxy, 4, margin);
+}
+
 int psx_ws_activation_margin(void) {
     const int margin = psx_ws_x_margin();
     return margin > 0 ? margin + ws_activation_guard_pixels : 0;
