@@ -269,6 +269,15 @@ static void rasterize_panel_legacy(void)
         }
         format_slot_status(i, buf, sizeof(buf));
         draw_text(s_panel, SSM_ROWS_X + 278, y + 42, buf, sub, 1);
+        {
+            /* A state another disc of the set left here: loading it mounts
+             * that disc, so the row says which one. */
+            const int disc = savestate_slot_disc(i);
+            if (disc >= 1 && disc != savestate_disc_scope()) {
+                snprintf(buf, sizeof(buf), "DISC %d", disc);
+                draw_text(s_panel, SSM_ROWS_X + 278, y + 62, buf, sub, 1);
+            }
+        }
         if (sel)
             draw_text(s_panel, SSM_ROWS_X + SSM_ROWS_W - 88, y + 82,
                       "SELECT", 0xFFFFD24Du, 1);
@@ -387,6 +396,15 @@ static void rasterize_panel_modern(void)
                         psx_ui_baseline_center(PSX_UI_SANS_SB, lpx, y + row_h / 2 - S(12)),
                         sel ? 0xFFFFFFFFu : PSX_UI_TEXT, buf, 0.2f);
             format_slot_status(i, buf, sizeof(buf));
+            {
+                /* A state another disc of the set left here: loading it
+                 * mounts that disc, so the row says which one. */
+                const int disc = savestate_slot_disc(i);
+                if (disc >= 1 && disc != savestate_disc_scope()) {
+                    size_t used = strlen(buf);
+                    snprintf(buf + used, sizeof(buf) - used, "  DISC %d", disc);
+                }
+            }
             psx_ui_text(&c, PSX_UI_MONO_R, S(11), lx,
                         psx_ui_baseline_center(PSX_UI_MONO_R, S(11), y + row_h / 2 + S(14)),
                         s_have_thumb[i] ? PSX_UI_MUTED : PSX_UI_DIM, buf, 1.0f);

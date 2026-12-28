@@ -11992,6 +11992,13 @@ static void load_disc_image(void) {
         storage.push_back(normalize_disc_path_for_launch(d).string());
     for (const auto& s : storage) roster.push_back(s.c_str());
     cdrom_disc_roster_set(roster.data(), (int)roster.size(), index);
+    {
+        std::vector<int> state_discs;
+        for (int i = 1; i <= (int)g_game_discs.size(); ++i)
+            state_discs.push_back(i);
+        savestate_set_disc_roster(state_discs.data(), (int)state_discs.size());
+        savestate_set_cross_disc(std::getenv("PSX_DIAGNOSTIC_REPLAY") == nullptr);
+    }
     if (!cdrom_disc_select(index)) {
         char msg[320];
         std::snprintf(msg, sizeof(msg), "Cannot load disc: %s",
@@ -22438,6 +22445,13 @@ session_reboot:
          * 1. That put the savestate disc token at _disc1 whatever was mounted,
          * which is the mix-up savestate_set_disc_scope() exists to prevent. */
         if (mounted >= 0) selected_disc_index = mounted + 1;
+        /* A slot may show a state another disc of the set left there; loading
+         * it mounts that disc. A recorded input replay restores its baseline
+         * from the mounted disc's file, so it sees only that disc. */
+        std::vector<int> state_discs;
+        for (int i = 1; i <= (int)roster.size(); ++i) state_discs.push_back(i);
+        savestate_set_disc_roster(state_discs.data(), (int)state_discs.size());
+        savestate_set_cross_disc(std::getenv("PSX_DIAGNOSTIC_REPLAY") == nullptr);
     }
     for (const auto& route : warm_cd_routes) {
         cdrom_register_warm_route(route.arm_lba, route.lbas.data(),
