@@ -737,6 +737,15 @@ void psx_irq_arm_compiled_resume_pc(uint32_t pc)
 static int      s_defer_switch_pending = 0;
 static uint32_t s_defer_switch_target  = 0;  /* TCB PCB[0] should name after the switch */
 static uint32_t s_defer_switch_from    = 0;  /* the interrupted thread to re-save cleanly */
+/* Clean pre-exception snapshot of the deferred-from thread. The guest handler
+ * has already written its (possibly poisoned) TCB save, so a cooperative
+ * ChangeThread that runs before the pending switch is honored must restore
+ * this snapshot before handing the pending switch to the scheduler. */
+static uint32_t s_defer_switch_gpr[32];
+static uint32_t s_defer_switch_hi, s_defer_switch_lo;
+static uint32_t s_defer_switch_sr, s_defer_switch_cause;
+static uint32_t s_defer_switch_pc;
+static int      s_defer_switch_snapshot_valid = 0;
 
 /* A/B toggle: PSX_DEFER_SWITCH=0 forces the legacy immediate-switch behavior
  * (longjmp the instant a mid-exception ChangeThread is detected, regardless of
@@ -759,6 +768,57 @@ void psx_defer_switch_state(int *pending, uint32_t *from, uint32_t *target) {
     if (pending) *pending = s_defer_switch_pending;
     if (from)    *from    = s_defer_switch_from;
     if (target)  *target  = s_defer_switch_target;
+}
+
+/* Called at the entry of a cooperative ChangeThread. If the calling thread is
+ * the one whose in-exception switch is still pending, hardware would have taken
+ * that pending switch before the resumed thread executed this call. Honor the
+ * pending switch now: restore the outgoing TCB from the clean pre-exception
+ * snapshot (so its interrupted ChangeThread re-runs when it is scheduled again),
+ * point PCB[0] at the pending target, and unwind to the scheduler. The
+ * premature cooperative target is discarded. Never returns when it takes the
+ * switch; returns 0 when no deferred switch preempts this call. */
+int psx_defer_switch_preempts_changethread(CPUState* cpu, uint32_t target_tcb)
+{
+    (void)target_tcb;
+    if (!s_defer_switch_pending || in_exception || !psx_hle_scheduler_enabled())
+        return 0;
+    uint32_t from = s_defer_switch_from;
+    uint32_t to   = s_defer_switch_target;
+    if (from == 0u || to == 0u || !s_defer_switch_snapshot_valid)
+        return 0;
+    if (psx_sched_current_tcb(cpu) != from)
+        return 0;
+    extern uint32_t psx_read_word(uint32_t addr);
+    if (psx_read_word(to & 0x1FFFFFFFu) != 0x4000u)
+        return 0;
+    {
+        extern int overlay_loader_shadow_native_thread_switch_bail(void);
+        if (overlay_loader_shadow_native_thread_switch_bail())
+            return 0;
+    }
+    extern void psx_sched_save_snapshot(CPUState* cpu, uint32_t tcb,
+                                        uint32_t resume_pc,
+                                        const uint32_t gpr[32],
+                                        uint32_t hi, uint32_t lo,
+                                        uint32_t sr, uint32_t cause);
+    uint32_t resume_pc = s_defer_switch_pc;
+    psx_sched_save_snapshot(cpu, from, resume_pc, s_defer_switch_gpr,
+                            s_defer_switch_hi, s_defer_switch_lo,
+                            s_defer_switch_sr, s_defer_switch_cause);
+    s_defer_switch_pending = 0;
+    s_defer_switch_target  = 0;
+    s_defer_switch_from    = 0;
+    s_defer_switch_snapshot_valid = 0;
+    psx_sched_set_current_tcb(cpu, to);
+    debug_server_log_thread_event(32, cpu, from, to, resume_pc);
+    g_dirty_interp_active = 0;
+    s_compiled_interrupt_resume_pc = 0;
+    g_sched_escape.target_tcb = to;
+    g_sched_escape.resume_pc  = 0;
+    g_sched_escape.reason     = PSX_RUN_YIELD_TO_TCB;
+    longjmp(g_scheduler_jmpbuf, 1); /* unwind to psx_scheduler_run; never returns */
+    return 1;
 }
 
 int psx_get_in_exception(void) { return in_exception; }
@@ -889,6 +949,7 @@ void interrupts_init(void) {
     s_defer_switch_pending = 0;
     s_defer_switch_target = 0;
     s_defer_switch_from = 0;
+    s_defer_switch_snapshot_valid = 0;
     /* Rematch soft-return: sticky BB/IRQ resume latches survive process lifetime.
      * pick_snap_resume_pc prefers them for tick-0 snaps → dig0 RAM + prior-match
      * game PC (host baseline pc=0x8006… vs guest BIOS 0xbfc0…) → hc-fork abort. */
@@ -927,6 +988,7 @@ void interrupts_resync_after_restore(void) {
     s_defer_switch_pending = 0;
     s_defer_switch_target = 0;
     s_defer_switch_from = 0;
+    s_defer_switch_snapshot_valid = 0;
     /* Host-only IRQ/escape ambient — not in the snap. Stale RFE/SENTINEL
      * escape flags from the pre-load timeline can bias the first same-thread
      * restore decision after rewind. Also zero resume-PC latches: the poll
@@ -1393,6 +1455,7 @@ void psx_check_interrupts(CPUState* cpu) {
                 s_defer_switch_pending = 0;
                 s_defer_switch_target  = 0;
                 s_defer_switch_from    = 0;
+                s_defer_switch_snapshot_valid = 0;
                 debug_server_log_thread_event(33, cpu, from_tcb, to_tcb, resume_pc);
             } else if (g_cosim_dirty_pump_site != 0) {
                 /* Not a real suspend boundary: dirty interpreter pump sites expose
@@ -1409,6 +1472,7 @@ void psx_check_interrupts(CPUState* cpu) {
                 s_defer_switch_pending = 0;
                 s_defer_switch_target  = 0;
                 s_defer_switch_from    = 0;
+                s_defer_switch_snapshot_valid = 0;
                 psx_sched_save_context(cpu, from_tcb, resume_pc);
                 psx_sched_set_current_tcb(cpu, to_tcb);
                 debug_server_log_thread_event(32, cpu, from_tcb, to_tcb, resume_pc);
@@ -1596,6 +1660,7 @@ irq_deliver_eval:
      * delivery that races an ack cannot leave a stale bit behind, and a
      * software-interrupt delivery gets IP2 reflecting the true line state
      * instead of whatever bit 10 happened to be left as. */
+    uint32_t pre_exception_cause = cpu->cop0[COP0_CAUSE];
     cpu->cop0[COP0_CAUSE] = (cpu->cop0[COP0_CAUSE] & ~0x7C) | (0 << 2);
     psx_irq_refresh_cause_ip2();
 
@@ -2209,6 +2274,13 @@ irq_deliver_eval:
                                              * code under the outgoing thread and never
                                              * reaches its own block leaders to be honored. */
             psx_sched_set_current_tcb(cpu, entry_tcb);
+            for (int i = 0; i < 32; i++) s_defer_switch_gpr[i] = saved_gpr[i];
+            s_defer_switch_hi = saved_hi;
+            s_defer_switch_lo = saved_lo;
+            s_defer_switch_sr = sr;
+            s_defer_switch_cause = pre_exception_cause;
+            s_defer_switch_pc = g_exception_real_epc;
+            s_defer_switch_snapshot_valid = 1;
             s_defer_switch_from    = entry_tcb;
             s_defer_switch_target  = exit_tcb;
             s_defer_switch_pending = 1;

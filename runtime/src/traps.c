@@ -378,6 +378,30 @@ void psx_sched_save_context(CPUState* cpu, uint32_t tcb, uint32_t resume_pc)
     psx_save_context_to_tcb(cpu, tcb, resume_pc);
 }
 
+/* Save an explicit pre-exception context snapshot into a TCB. Used when a
+ * deferred in-exception switch is honored ahead of a cooperative ChangeThread
+ * the resumed outgoing thread had started prematurely: the outgoing thread's
+ * TCB is restored to its clean interrupted state so it re-executes that call
+ * after the pending switch target has run. */
+void psx_sched_save_snapshot(CPUState* cpu, uint32_t tcb, uint32_t resume_pc,
+                             const uint32_t gpr[32], uint32_t hi, uint32_t lo,
+                             uint32_t sr, uint32_t cause)
+{
+    psx_assert_no_sentinel_pc("save_context_snapshot", tcb, resume_pc);
+    uint32_t save = tcb + 8u;
+    for (int i = 1; i < 32; i++) {
+        if (i == 26) continue; /* k0 is the BIOS restore jump register. */
+        cpu->write_word(save + (uint32_t)i * 4u, gpr[i]);
+    }
+    cpu->write_word(save + 128u, resume_pc);
+    cpu->write_word(save + 132u, hi);
+    cpu->write_word(save + 136u, lo);
+    cpu->write_word(save + 140u, (sr & ~0x3Fu) | ((sr & 0x0Fu) << 2));
+    cpu->write_word(save + 144u, cause);
+    thread_ctx_ring_log(cpu, tcb, resume_pc, 0);
+    debug_server_log_thread_event(1, cpu, tcb, tcb, resume_pc);
+}
+
 void psx_sched_set_current_tcb(CPUState* cpu, uint32_t tcb)
 {
     psx_set_current_tcb(cpu, tcb);
@@ -655,6 +679,15 @@ static int psx_request_thread_switch(CPUState* cpu, uint32_t target_tcb)
 {
     uint32_t current_tcb = psx_current_tcb_ptr(cpu);
     debug_server_log_thread_event(3, cpu, current_tcb, target_tcb, 0);
+    /* If an in-exception switch from this same thread is still deferred, the
+     * interrupted thread must not execute this ChangeThread yet: hardware took
+     * the handler's switch first. Honor the pending switch from the clean
+     * pre-exception snapshot and let the thread re-run this call later. */
+    {
+        extern int psx_defer_switch_preempts_changethread(CPUState*, uint32_t);
+        if (psx_defer_switch_preempts_changethread(cpu, target_tcb))
+            return 1; /* unreachable when it takes the switch */
+    }
     if (!psx_is_valid_tcb(cpu, current_tcb) || !psx_is_valid_tcb(cpu, target_tcb)) {
         debug_server_log_thread_event(4, cpu, current_tcb, target_tcb, 0);
         return 0; /* invalid TCB(s): caller falls back to the manual-RFE path */
