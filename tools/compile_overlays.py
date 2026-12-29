@@ -2572,6 +2572,19 @@ static inline int psx_ws_sxy_cull4(CPUState *cpu, uint32_t base, int o0, int o1,
     sxy[3] = cpu->read_word(base + (uint32_t)o3);
     return psx_ws_sxy_all_offscreen(sxy, 4, margin);
 }
+#ifndef PSX_WS_TILE_RECT_HELPERS
+#define PSX_WS_TILE_RECT_HELPERS
+/* Tile-window rect widen for the terrain/floor tile loop (same math as gpu.c
+ * psx_ws_worldmap_rect_left/width). Identity at 4:3 (margin <= 0). */
+static inline int32_t psx_ws_tile_rect_left(int32_t vanilla) {
+    int m = psx_ws_x_margin();
+    return m > 0 ? vanilla - m : vanilla;
+}
+static inline int32_t psx_ws_tile_rect_width(int32_t vanilla) {
+    int m = psx_ws_x_margin();
+    return m > 0 ? vanilla + 2 * m : vanilla;
+}
+#endif
 #endif
 '''
 
@@ -2656,9 +2669,21 @@ def patch_ws_sxy_culls(src: str) -> str:
                 ok = False
                 break
             offsets.append(int(em.group(2) or 0))
-        if not ok:
-            continue
         old_cond = f'(cpu->gpr[{target}] != cpu->gpr[0])'
+        if not ok:
+            # Scratch-spill form (towns/fields): the same 0xFF00FF00 reject
+            # ANDs two freshly loaded SXY pairs with the previous pair spilled
+            # through scratchpad (0x1F800010/14), so the leaves have different
+            # base registers. Without the exact base/offset we cannot emit the
+            # precise rewrite, but forcing the reject not-taken while wide is
+            # the same safe keep used by [widescreen.cull] branch_keep_sites.
+            if (len(loads) >= 2 and masks and not [x for x in leaves if x[0] == 'unk']
+                    and old_cond in line):
+                new_cond = (f'(psx_ws_x_margin() > 0 ? 0 : '
+                            f'(cpu->gpr[{target}] != cpu->gpr[0])) /* ws branch keep */')
+                lines[i] = line.replace(old_cond, new_cond, 1)
+                patched += 1
+            continue
         args = ', '.join(str(o) for o in offsets)
         new_cond = (f'(cpu->gpr[{target}] != cpu->gpr[0]) && '
                     f'(psx_ws_x_margin() <= 0 || psx_ws_sxy_cull{len(loads)}'
@@ -2667,6 +2692,54 @@ def patch_ws_sxy_culls(src: str) -> str:
             continue
         lines[i] = line.replace(old_cond, new_cond, 1)
         patched += 1
+    if not patched:
+        return src
+    return ''.join(lines)
+
+
+_WS_RECT_NEG_RE = re.compile(r'cpu->gpr\[(\d+)\] = -128;')
+_WS_RECT_SEQ_RE = re.compile(r'cpu->gpr\[(\d+)\] = (-112|256|224);')
+
+
+def patch_ws_tile_rects(src: str) -> str:
+    """Widen the overlay tile-window rect (-128,-112,256,224) while native-wide.
+
+    The terrain/floor tile loop is bounded by a screen-space rect built as four
+    immediate loads stored as stack halfwords. Only the world-map overlay
+    variant's sites are named in game.toml; town/field variants put the same
+    sequence at different addresses, leaving their tile loop 256 px wide and
+    the right-hand floor tiles ungenerated. Match the generated signature and
+    wrap the left/width loads; identity at margin <= 0.
+    """
+    lines = src.splitlines(keepends=True)
+    patched = 0
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = _WS_RECT_NEG_RE.search(line)
+        if m and 'psx_ws_tile_rect_left' not in line:
+            reg = m.group(1)
+            seq = []
+            idxs = []
+            for j in range(i, min(len(lines), i + 130)):
+                sm = _WS_RECT_SEQ_RE.search(lines[j])
+                if sm and sm.group(1) == reg:
+                    seq.append(sm.group(2))
+                    idxs.append(j)
+                    if len(seq) == 3:
+                        break
+            if seq == ['-112', '256', '224']:
+                lines[i] = line.replace(
+                    f'cpu->gpr[{reg}] = -128;',
+                    f'cpu->gpr[{reg}] = (uint32_t)psx_ws_tile_rect_left((int32_t)-128);',
+                    1)
+                j = idxs[1]
+                lines[j] = lines[j].replace(
+                    f'cpu->gpr[{reg}] = 256;',
+                    f'cpu->gpr[{reg}] = (uint32_t)psx_ws_tile_rect_width((int32_t)256);',
+                    1)
+                patched += 1
+        i += 1
     if not patched:
         return src
     return ''.join(lines)
@@ -2731,6 +2804,7 @@ def patch_generated_c(src: str, load_addr: int, size: int) -> str:
     src = re.sub(r'^void func_([0-9A-Fa-f]{8})\(CPUState\* cpu\)$',
                  add_export, src, flags=re.MULTILINE)
     src = patch_ws_sxy_culls(src)
+    src = patch_ws_tile_rects(src)
 
     return src
 
@@ -2799,6 +2873,7 @@ def patch_generated_c_static(src: str, load_addr: int, size: int) -> tuple:
     src = re.sub(r'^void func_([0-9A-Fa-f]{8})\(CPUState\* cpu\)$',
                  collect_fn, src, flags=re.MULTILINE)
     src = patch_ws_sxy_culls(src)
+    src = patch_ws_tile_rects(src)
 
     return src, sorted(func_virt_addrs)
 
