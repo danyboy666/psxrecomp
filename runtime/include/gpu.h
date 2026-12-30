@@ -327,6 +327,10 @@ uint32_t psx_ws_scene_base(void);
 /* 1 if `base` received a real GTE 3D draw within the last few frames. */
 int psx_ws_scene_recent(uint32_t base);
 int psx_ws_scene_live(void);
+/* 1 if `base` received a GTE scene draw since its most recent full wide clear
+ * (or clear-all reveal), i.e. its revealed margins hold live scene pixels and
+ * are safe to save into the present margin snapshot. */
+int psx_ws_base_margins_valid(uint32_t base);
 int psx_ws_gameplay_tagged(void);
 int psx_ws_game_mode_live(void);
 /* Netplay own-view mods: while on, psx_ws_x_margin() is 0 (the stock cull)

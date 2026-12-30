@@ -252,6 +252,7 @@ static uint32_t ws_last_tag_stamp = (uint32_t)-1000; /* frame of newest tag */
 static uint32_t ws_last_3d_stamp  = (uint32_t)-1000; /* frame of newest shaded prim (diagnostic) */
 extern uint64_t s_frame_count;               /* defined in debug_server.c */
 extern int      mdec_recently_active(uint32_t within_frames);  /* mdec.c */
+extern int      mdec_last_color_is_cinematic(uint32_t within_frames); /* mdec.c */
 
 static int ws_configured(void) { return ws_xnum != ws_xden; }
 
@@ -348,7 +349,57 @@ uint32_t psx_ws_scene_base(void) { return ws_scene_base; }
 static uint32_t ws_scene_tab_base[WS_SCENE_BASES];
 static uint32_t ws_scene_tab_frame[WS_SCENE_BASES];
 static int      ws_scene_tab_n = 0;
+
+/* Per-base margin validity. A full framebuffer clear wipes the wide surface's
+ * revealed margins too; if no GTE scene draw lands in that base afterwards,
+ * those margins are black/empty and must not overwrite the last good margin
+ * snapshot. Sequence numbers (not frame stamps) resolve draw-vs-clear order
+ * within one frame. */
+#define WS_MARGIN_BASES 16
+typedef struct WsMarginBase {
+    uint32_t base;
+    uint32_t draw_seq;
+    uint32_t clear_seq;
+} WsMarginBase;
+static WsMarginBase ws_margin_bases[WS_MARGIN_BASES];
+static int      ws_margin_base_n = 0;
+static uint32_t ws_margin_seq = 0;
+static uint32_t ws_margin_clear_all_seq = 0;
+
+static WsMarginBase *ws_margin_base_slot(uint32_t base, int create) {
+    for (int i = 0; i < ws_margin_base_n; i++)
+        if (ws_margin_bases[i].base == base) return &ws_margin_bases[i];
+    if (!create || ws_margin_base_n >= WS_MARGIN_BASES) return NULL;
+    WsMarginBase *s = &ws_margin_bases[ws_margin_base_n++];
+    s->base = base;
+    s->draw_seq = 0;
+    s->clear_seq = 0;
+    return s;
+}
+static void ws_note_base_margin_draw(uint32_t base) {
+    WsMarginBase *s = ws_margin_base_slot(base, 1);
+    if (s) s->draw_seq = ++ws_margin_seq;
+}
+static void ws_note_base_margin_clear(uint32_t base) {
+    WsMarginBase *s = ws_margin_base_slot(base, 1);
+    if (s) s->clear_seq = ++ws_margin_seq;
+}
+static void ws_note_all_margin_clear(void) {
+    ws_margin_clear_all_seq = ++ws_margin_seq;
+}
+int psx_ws_base_margins_valid(uint32_t base) {
+    WsMarginBase *s = ws_margin_base_slot(base, 0);
+    if (!s) return 0;
+    return s->draw_seq > s->clear_seq && s->draw_seq > ws_margin_clear_all_seq;
+}
+static void ws_reset_margin_state(void) {
+    ws_margin_base_n = 0;
+    ws_margin_seq = 0;
+    ws_margin_clear_all_seq = 0;
+}
+
 static void ws_note_scene_draw(uint32_t base, uint32_t f) {
+    ws_note_base_margin_draw(base);
     for (int i = 0; i < ws_scene_tab_n; i++)
         if (ws_scene_tab_base[i] == base) { ws_scene_tab_frame[i] = f; return; }
     if (ws_scene_tab_n < WS_SCENE_BASES) {
@@ -567,6 +618,7 @@ static void ws_reset_scene_history(void) {
     ws_last_ovh_stamp = ws_sust_ovh_stamp = expired;
     ws_gte_frame = ws_ovh_frame = (uint32_t)-1;
     ws_gte_count = ws_gte_prev_verts = ws_ovh_count = ws_ovh_prev = 0;
+    ws_reset_margin_state();
 }
 
 static uint32_t s_ws_fmv_frame_cache = 0xFFFFFFFFu;
@@ -752,7 +804,8 @@ int gpu_ws_present_native_43(void) {
     if (f != s_ws_fmv_frame_cache) {
         s_ws_fmv_frame_cache = f;
         GpuDisplayInfo di; gpu_get_display_info(&di);
-        s_ws_fmv_cached = di.depth24 || mdec_recently_active(WS_FMV_HYSTERESIS);
+        s_ws_fmv_cached = di.depth24 ||
+            mdec_last_color_is_cinematic(WS_FMV_HYSTERESIS);
     }
     if (hold_enabled)
         return ws_scene_hold_classify(&s_ws_scene_hold,
@@ -3655,8 +3708,8 @@ int gpu_ws_nw_flat_backdrop_enabled(void) {
 }
 /* Live gameplay-world signal (false at boot, true in intro + gameplay). */
 int psx_ws_game_mode_live(void) { return ws_game_mode(); }
-static int ws_nw_backdrop_stretch_quad(int32_t *vx, const int32_t *vy) {
-    if (!ws_nw_backdrop || !ws_native_wide_active() || ws_nw_explicit_hud_delta(NULL)) return 0;
+static int ws_nw_fullscreen_quad_stretch(int32_t *vx, const int32_t *vy) {
+    if (!ws_native_wide_active()) return 0;
     int32_t extra = ws_nw_extra();
     if (extra <= 0) return 0;
     int32_t X = ws_disp_x();
@@ -3686,6 +3739,11 @@ static int ws_nw_backdrop_stretch_quad(int32_t *vx, const int32_t *vy) {
         vx[i] = cx + (d * (W + extra) + (d >= 0 ? W / 2 : -W / 2)) / W;
     }
     return 1;
+}
+
+static int ws_nw_backdrop_stretch_quad(int32_t *vx, const int32_t *vy) {
+    if (!ws_nw_backdrop || !ws_native_wide_active() || ws_nw_explicit_hud_delta(NULL)) return 0;
+    return ws_nw_fullscreen_quad_stretch(vx, vy);
 }
 
 /* [widescreen] Which reveal margin the triangle (i0,i1,i2) of a stretched
@@ -4052,6 +4110,7 @@ static void ws_nw_sync_target(void) {
 static void ws_clear_all_reveal_margins(void) {
     for (int i = 0; i < ws_fb_n; i++)
         gr_wide_clear_margins((int)ws_fb_base[i], 0, 512, 0, 3);
+    ws_note_all_margin_clear();
     /* The synthetic sides were just blacked. Force the next presents to refill
      * them from the scene's surface (battle-end result, scene transitions) until
      * a fresh 3D draw re-establishes the per-buffer recency. */
@@ -5796,7 +5855,12 @@ static void gp0_exec_textured_quad(void) {
             for (int i = 0; i < 4; i++) vx[i] = ws_scale_about(vx[i], ws_ax);
     }
     ws_auto_ui_transform_quad(vx, vy);
-    ws_nw_backdrop_stretch_quad(vx, vy);   /* full-frame 2D backdrop image stretch (no-op else) */
+    /* Full-frame 2D backdrop/MDEC-effect quad: stretch across the native-wide
+     * width in gameplay (spell effects, battle result backdrop, full-screen
+     * fades). Ordinary world/character quads never span the whole frame. */
+    if (!ws_nw_backdrop_stretch_quad(vx, vy) &&
+        ws_native_wide_active() && !ws_nw_explicit_hud_delta(NULL))
+        ws_nw_fullscreen_quad_stretch(vx, vy);
     ws_nw_hud_shift_vertices(vx, 4);
 
     for (int i = 0; i < 4; i++) {
@@ -5964,6 +6028,8 @@ static void gp0_exec_shaded_textured_quad(void) {
 
     ws_screen_transform_quad(vx);
     ws_auto_ui_transform_quad(vx, vy);
+    if (ws_native_wide_active() && !ws_nw_explicit_hud_delta(NULL))
+        ws_nw_fullscreen_quad_stretch(vx, vy);
     ws_nw_hud_shift_vertices(vx, 4);
     for (int i = 0; i < 4; i++) {
         vx[i] += draw_offset_x;
@@ -6364,8 +6430,10 @@ static void gp0_exec_fill_rect(void) {
           dst_x == (uint32_t)local_base))) {
         /* Paused frame (post-battle result): nothing repaints the margins, so
          * wiping them blacked the sides. Live scenes repaint them this frame. */
-        if (!(color16 == 0 && !psx_ws_scene_live()))
+        if (!(color16 == 0 && !psx_ws_scene_live())) {
+            ws_note_base_margin_clear(dst_x);
             gr_wide_clear((int)dst_x, (int)dst_y, (int)height, color16);
+        }
     }
 }
 

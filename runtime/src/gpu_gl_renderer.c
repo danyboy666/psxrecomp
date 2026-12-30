@@ -1041,6 +1041,51 @@ static int wide_index(GLuint fbo) {
         if (s_wide_fbo[i] == fbo) return i;
     return -1;
 }
+
+/* Per-wide-surface reveal-margin content bits: bit0 left strip, bit1 right
+ * strip have been painted by a draw since the last clear/wipe of that surface.
+ * Present uses these (instead of GTE-draw recency) to decide whether a
+ * displayed surface's own margins can be kept, refilled from the snapshot, and
+ * when a fresh snapshot can be captured. This keeps 2D battle backgrounds,
+ * full-width overlays and spell effects updating the margins too. */
+static uint8_t  s_wide_mvalid[WIDE_MAX_SURF];
+static uint64_t s_wide_mseq = 0;
+static uint64_t s_wide_last_mseq = 0;
+static int      s_wide_last_mi = -1;
+static uint8_t  s_wide_last_msides = 0;
+static uint8_t  s_msnap_sides = 0;
+static uint64_t s_msnap_saved_seq = 0;
+
+static void wide_margin_state_reset(void) {
+    for (int i = 0; i < WIDE_MAX_SURF; i++) s_wide_mvalid[i] = 0;
+    s_wide_mseq = 0;
+    s_wide_last_mseq = 0;
+    s_wide_last_mi = -1;
+    s_wide_last_msides = 0;
+    s_msnap_sides = 0;
+    s_msnap_saved_seq = 0;
+}
+static void wide_margin_clear(int i, uint8_t sides) {
+    if (i < 0 || i >= WIDE_MAX_SURF) return;
+    s_wide_mvalid[i] &= (uint8_t)~sides;
+    if (s_wide_last_mi == i) s_wide_last_msides &= (uint8_t)~sides;
+}
+static void wide_margin_mark(int i, int x0, int y0, int x1, int y1, int owner) {
+    if (i < 0 || i >= WIDE_MAX_SURF || g_wide_w <= 0) return;
+    int native_w = g_wide_w - 2 * g_wide_off;
+    if (native_w <= 0) return;
+    if (y1 <= 0 || y0 >= VRAM_H || x1 <= 0 || x0 >= g_wide_w) return;
+    uint8_t allowed = owner == 1 ? 1u : owner == 2 ? 2u : 3u;
+    uint8_t hit = 0;
+    if ((allowed & 1u) && x0 < g_wide_off) hit |= 1u;
+    if ((allowed & 2u) && x1 > g_wide_off + native_w) hit |= 2u;
+    if (!hit) return;
+    s_wide_mvalid[i] |= hit;
+    s_wide_last_mi = i;
+    s_wide_last_msides = hit;
+    s_wide_last_mseq = ++s_wide_mseq;
+}
+
 static void wst_add(int i, int x0, int y0, int x1, int y1) {
     if (i < 0 || i >= WIDE_MAX_SURF) return;
     if (x0 < 0) x0 = 0;
@@ -1065,8 +1110,8 @@ static void wst_clear(int i) { s_wst_x0[i] = s_wst_y0[i] = s_wst_x1[i] = s_wst_y
  * was drawn under (checked draws keep the stencil equal to alpha). The bbox
  * is widened by 2 px each way for sub-pixel positions and line quads. */
 static void wst_note_draw(GLuint fbo, const float *v, int n, int stride,
-                          int dx, float scale, float centre, int check) {
-    if (check || n <= 0) return;
+                          int dx, float scale, float centre, int check, int owner) {
+    if (n <= 0) return;
     int i = wide_index(fbo);
     if (i < 0) return;
     float lo = v[0], hi = v[0], ylo = v[1], yhi = v[1];
@@ -1090,8 +1135,11 @@ static void wst_note_draw(GLuint fbo, const float *v, int n, int stride,
         }
         lo = t[0]; hi = t[1];
     }
-    wst_add(i, (int)floorf(lo) + dx - 2, (int)floorf(ylo) - 2,
-            (int)ceilf(hi) + dx + 3, (int)ceilf(yhi) + 3);
+    int bx0 = (int)floorf(lo) + dx - 2, by0 = (int)floorf(ylo) - 2;
+    int bx1 = (int)ceilf(hi) + dx + 3, by1 = (int)ceilf(yhi) + 3;
+    wide_margin_mark(i, bx0, by0, bx1, by1, owner);
+    if (check) return;
+    wst_add(i, bx0, by0, bx1, by1);
 }
 
 /* ---- dirty-rect helpers ------------------------------------------------- */
@@ -4337,7 +4385,7 @@ static void flush_tex_batch_impl(void) {
     if (mirror) {   /* the stencil it may leave behind alpha */
         float sc, ce;
         wide_bd_scale(s_tb_gate, &sc, &ce);
-        wst_note_draw(g_wide_cur, s_tb, nverts, TEXV, wide_dx(), sc, ce, s_mask_check);
+        wst_note_draw(g_wide_cur, s_tb, nverts, TEXV, wide_dx(), sc, ce, s_mask_check, 0);
     }
     /* Windowed high-resolution surface: the same batch at S, queued and
      * replayed in one render pass at the next sync point (see s_hq), with its
@@ -4645,7 +4693,7 @@ static void flush_flat_batch_impl(void) {
     if (mirror) {
         float sc, ce;
         wide_bd_scale(s_fb_gate, &sc, &ce);
-        wst_note_draw(g_wide_cur, s_fb, nverts, 6, wide_dx(), sc, ce, s_mask_check);
+        wst_note_draw(g_wide_cur, s_fb, nverts, 6, wide_dx(), sc, ce, s_mask_check, owner);
     }
     s_hq_depth_cur = dmode;
     if (hiw_on() || (mirror && fmode == GL_TRIANGLES && wide_queue_live())) {
@@ -5187,7 +5235,7 @@ static void gpu_geometry(GLenum mode, const int *xs, const int *ys,
         if (mirror) {
             float sc, ce;
             wide_bd_scale(bd_prim_gate(xs, n, 0), &sc, &ce);
-            wst_note_draw(g_wide_cur, verts, n, 6, wide_dx(), sc, ce, s_mask_check);
+            wst_note_draw(g_wide_cur, verts, n, 6, wide_dx(), sc, ce, s_mask_check, 0);
         }
         if ((hiw_on() || (mirror && draw_mode == GL_TRIANGLES && wide_queue_live())) &&
             hiw_enqueue_geo(draw_mode == GL_TRIANGLES && is_line ? quad : verts,
@@ -5489,6 +5537,18 @@ static void gpu_textured_triangle(const int *xs, const int *ys,
 static void wide_flat_rect_direct(int wx, int y, int ww, int h, uint16_t c, int semi) {
     ws_margin_diag_note(WS_MD_OVERLAY_DIRECT, ww, semi);
     if (ww <= 0 || h <= 0) return;
+    if (g_wide_cur) {
+        int mi = wide_index(g_wide_cur);
+        if ((c & 0x7FFFu) == 0) {
+            /* Full-screen black clear/backdrop layer: do not count it as live
+             * margin content or snapshot it (paused battle-result frames draw a
+             * black base then only the 4:3 centre). Let the last live snapshot
+             * refill the margins instead of persisting black side bars. */
+            wide_margin_clear(mi, 3);
+        } else {
+            wide_margin_mark(mi, wx, y, wx + ww, y + h, 0);
+        }
+    }
     float r = ((c & 0x1F) << 3) / 255.0f;
     float g = (((c >> 5) & 0x1F) << 3) / 255.0f;
     float b = (((c >> 10) & 0x1F) << 3) / 255.0f;
@@ -6834,6 +6894,7 @@ static int init_gpu_raster(void) {
     for (int i = 0; i < WIDE_MAX_SURF; i++) {
         s_wide_tex[i] = 0; s_wide_fbo[i] = 0; s_wide_base[i] = -1;
     }
+    wide_margin_state_reset();
     g_wide_w = 0; g_wide_off = 0; g_wide_cur = 0; g_wide_cur_base = 0;
 
     s_raster_ok = 1;
@@ -7570,7 +7631,9 @@ static void wide_free_all(void) {
         s_wide_base[i] = -1;
         s_wide_as[i] = 0;
         wst_clear(i);
+        wide_margin_clear(i, 3);
     }
+    wide_margin_state_reset();
     g_wide_cur = 0;
 }
 
@@ -7702,6 +7765,21 @@ static void glb_wide_clear(int base_x, int y, int h, uint16_t color) {
     hiw_flush_queue();   /* queued wide mirrors land before the clear */
     GLuint fbo = wide_fbo_for(base_x);
     if (!fbo) { s_cw_wide_ms += cw_ms() - t0; return; }
+    {
+        int mi = wide_index(fbo);
+        if (mi >= 0) {
+            if (color != 0) {
+                /* A solid (non-black) full-width fill paints the margins with
+                 * the same colour as the centre (screen flash/fade). */
+                s_wide_mvalid[mi] |= 3u;
+                s_wide_last_mi = mi;
+                s_wide_last_msides = 3u;
+                s_wide_last_mseq = ++s_wide_mseq;
+            } else {
+                wide_margin_clear(mi, 3);
+            }
+        }
+    }
     gl_perf_mirror_begin();
     int H = VRAM_H * s_out_scale;
     int y0 = y * s_out_scale, y1 = (y + h) * s_out_scale;
@@ -7736,6 +7814,7 @@ static void glb_wide_clear_margins(int base_x, int y, int h, uint16_t color, int
     hiw_flush_queue();   /* queued wide mirrors land before the clear */
     GLuint fbo = wide_fbo_for(base_x);
     if (!fbo) { s_cw_wide_ms += cw_ms() - t0; return; }
+    wide_margin_clear(wide_index(fbo), (uint8_t)(sides & 3));
     gl_perf_mirror_begin();
     int H = VRAM_H * s_out_scale;
     int W = g_wide_w * s_out_scale;
@@ -11013,7 +11092,7 @@ static void wide_blit_center(GLuint wide_fbo, int base_x, int disp_y, int disp_h
  * the displayed one can have black margins. The centre (and any 2D menu drawn
  * there) must stay the DISPLAYED buffer's, so only the margins are copied. */
 static void wide_copy_margins_from_scaled(GLuint src_fbo, int srcS,
-                                        GLuint dst_fbo, int dstS) {
+                                        GLuint dst_fbo, int dstS, int sides) {
     if (!p_glBlitFramebuffer || !src_fbo || !dst_fbo || src_fbo == dst_fbo) return;
     if (g_wide_w <= 0 || g_wide_off <= 0) return;
     /* The two wide surfaces can be allocated at different internal scales
@@ -11026,8 +11105,10 @@ static void wide_copy_margins_from_scaled(GLuint src_fbo, int srcS,
     if (sm <= 0 || sm * 2 >= sW || dm <= 0 || dm * 2 >= dW) return;
     p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, src_fbo);
     p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, dst_fbo);
-    p_glBlitFramebuffer(0, 0, sm, sH, 0, 0, dm, dH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-    p_glBlitFramebuffer(sW - sm, 0, sW, sH, dW - dm, 0, dW, dH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    if (sides & 1)
+        p_glBlitFramebuffer(0, 0, sm, sH, 0, 0, dm, dH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    if (sides & 2)
+        p_glBlitFramebuffer(sW - sm, 0, sW, sH, dW - dm, 0, dW, dH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, 0);
     p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, 0);
 }
@@ -11047,17 +11128,21 @@ static void margin_snapshot_free(void) {
     if (s_msnap_rb)  { p_glDeleteRenderbuffers(1, &s_msnap_rb); s_msnap_rb = 0; }
     s_msnap_scale = 0;
     s_msnap_valid = 0;
+    s_msnap_sides = 0;
+    s_msnap_saved_seq = 0;
 }
 
-static void margin_snapshot_save(GLuint src_fbo, int srcS) {
+static void margin_snapshot_save(GLuint src_fbo, int srcS, int sides) {
     ws_margin_diag_note(WS_MD_SNAP_SAVE, srcS, s_msnap_valid);
-    if (!p_glBlitFramebuffer || !src_fbo || g_wide_w <= 0 || g_wide_off <= 0) return;
+    if (!p_glBlitFramebuffer || !src_fbo || g_wide_w <= 0 || g_wide_off <= 0 ||
+        (sides & 3) == 0) return;
     if (!s_msnap_fbo || s_msnap_scale != srcS) {
         margin_snapshot_free();
         if (!wide_alloc_surface(srcS, &s_msnap_tex, &s_msnap_rb, &s_msnap_fbo)) return;
         s_msnap_scale = srcS;
     }
-    wide_copy_margins_from_scaled(src_fbo, srcS, s_msnap_fbo, s_msnap_scale);
+    wide_copy_margins_from_scaled(src_fbo, srcS, s_msnap_fbo, s_msnap_scale, sides & 3);
+    s_msnap_sides |= (uint8_t)(sides & 3);
     s_msnap_valid = 1;
 }
 
@@ -11091,20 +11176,31 @@ static void wide_clamp_join_edges(GLuint wide_fbo, int base_x, int S) {
     p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, 0);
 }
 
-static int present_wide_fbo_impl(int disp_x, int disp_y, int disp_h, int linear) {
-    if (rth_record_mode()) {
-        /* The caller falls back to the CPU path on 0: answer from the mirror. */
-        if (!s_ctx || !s_raster_ok || !rth_mirror_wide_present_ok(disp_x)) return 0;
-        const int32_t a[4] = { disp_x, disp_y, disp_h, linear };
-        if (rth_record_present(RTH_PRESENT_WIDE, 4, a)) return 1;
-        gl_rth_acquire("present_oversize");
-    }
+/* Capture the emulation-thread margin state that the wide present uses, so a
+ * render-thread replay judges the recorded frame against the same state
+ * instead of racing ahead with later gpu.c globals. */
+static void present_wide_facts(int disp_x, int *scene_base, int *scene_live,
+                               int *scene_valid, int *disp_valid) {
+    const uint32_t sb = psx_ws_scene_base();
+    *scene_base = sb == 0xFFFFFFFFu ? -1 : (int)sb;
+    *scene_live = psx_ws_scene_live();
+    *scene_valid = *scene_base >= 0
+        ? psx_ws_base_margins_valid((uint32_t)*scene_base) : 0;
+    *disp_valid = psx_ws_scene_recent((uint32_t)disp_x) &&
+                  psx_ws_base_margins_valid((uint32_t)disp_x);
+}
+
+static int present_wide_fbo_impl(int disp_x, int disp_y, int disp_h, int linear,
+                                 int scene_base, int scene_live,
+                                 int scene_valid, int disp_valid) {
     if (!s_ctx || !s_raster_ok || g_wide_w <= 0) return 0;
+    (void)scene_base; (void)scene_live; (void)scene_valid; (void)disp_valid;
     GLuint fbo = 0, tex = 0;
-    int wide_as = 0;
+    int wide_as = 0, disp_idx = -1;
     for (int i = 0; i < WIDE_MAX_SURF; i++)
         if (s_wide_fbo[i] && s_wide_base[i] == disp_x) {
             fbo = s_wide_fbo[i]; tex = s_wide_tex[i]; wide_as = s_wide_as[i];
+            disp_idx = i;
             if (s_alloc_scale) {   /* the rows a scale step rescales */
                 int y0 = disp_y < 0 ? 0 : disp_y;
                 int y1 = disp_y + disp_h > VRAM_H ? VRAM_H : disp_y + disp_h;
@@ -11122,42 +11218,42 @@ static int present_wide_fbo_impl(int disp_x, int disp_y, int disp_h, int linear)
     flush_tex_batch();
     flush_cpu_upload();
     hiw_flush_queue();   /* windowed: queued wide mirrors */
-    /* Refill only the side margins from the PREVIOUS present's snapshot of
-     * the surface the 3D scene was drawn into. Skip when the displayed buffer
-     * itself received a real 3D draw recently: its sides are already correct.
-     * Only hidden-work-buffer scenes (dialogue/menu/battle intro) need the
-     * copy, and they need it one frame late (see s_msnap). */
+    /* Refill only side margins that the displayed wide surface has not painted
+     * with content since its last clear/wipe, using the last good snapshot.
+     * A surface whose own margins were drawn (3D world, 2D battle background,
+     * full-width overlay/flash, spell effect) keeps them, so effects update
+     * the sides in lock-step with the centre instead of being overwritten by
+     * a stale snapshot. */
+    uint8_t disp_mvalid = disp_idx >= 0 ? s_wide_mvalid[disp_idx] : 0;
+    uint8_t need = 0;
     if (!wide_center_is_canonical())
         ws_margin_diag_note(WS_MD_REFILL_SKIP_CANON, (int)disp_x, 0);
-    else if (psx_ws_scene_recent((uint32_t)disp_x))
-        ws_margin_diag_note(WS_MD_REFILL_SKIP_RECENT, (int)disp_x, 0);
-    else if (!s_msnap_valid || !s_msnap_fbo)
-        ws_margin_diag_note(WS_MD_REFILL_SKIP_INVALID, (int)disp_x, s_msnap_valid);
-    if (g_wide_w > 0 && wide_center_is_canonical() &&
-        !psx_ws_scene_recent((uint32_t)disp_x) &&
-        s_msnap_valid && s_msnap_fbo) {
+    else {
+        need = (uint8_t)((~disp_mvalid) & s_msnap_sides & 3u);
+        if (!need)
+            ws_margin_diag_note(WS_MD_REFILL_SKIP_RECENT, (int)disp_x, 0);
+        else if (!s_msnap_valid || !s_msnap_fbo)
+            ws_margin_diag_note(WS_MD_REFILL_SKIP_INVALID, (int)disp_x, s_msnap_valid);
+    }
+    if (g_wide_w > 0 && need && s_msnap_valid && s_msnap_fbo) {
         ws_margin_diag_note(WS_MD_SNAP_REFILL, (int)disp_x, s_msnap_scale);
         wide_copy_margins_from_scaled(s_msnap_fbo, s_msnap_scale, fbo,
-                                      wide_as > 0 ? wide_as : s_out_scale);
+                                      wide_as > 0 ? wide_as : s_out_scale,
+                                      (int)need);
     }
-    /* Feed the snapshot AFTER the copy above: it is consumed one present
-     * later, matching the displayed buffer's one-frame-old centre.
-     * ONLY while the 3D scene is live: on a paused frame (post-battle
-     * EXP/result screen, or the guest stall) ws_clear_all_reveal_margins()
-     * has just blacked every display base's sides, so saving here would
-     * poison the snapshot with black margins and the one-present-delayed
-     * refill above would keep painting black bars forever. Retain the last
-     * LIVE snapshot instead; the refill restores those sides each present. */
-    {
-        const int sbase = (int)psx_ws_scene_base();
-        if (sbase >= 0 && psx_ws_scene_live()) {
-            for (int i = 0; i < WIDE_MAX_SURF; i++)
-                if (s_wide_fbo[i] && s_wide_base[i] == sbase) {
-                    margin_snapshot_save(s_wide_fbo[i],
-                        s_wide_as[i] > 0 ? s_wide_as[i] : s_out_scale);
-                    break;
-                }
+    /* Feed the snapshot AFTER the copy above, from the wide surface that got
+     * fresh margin content since the previous present. A frame with no margin
+     * draws (paused UI, guest stall) leaves the last good snapshot untouched. */
+    if (s_wide_last_mi >= 0 && s_wide_last_mi < WIDE_MAX_SURF &&
+        s_wide_last_mseq != s_msnap_saved_seq) {
+        int li = s_wide_last_mi;
+        uint8_t sides = s_wide_mvalid[li] & 3u;
+        if (sides && s_wide_fbo[li]) {
+            margin_snapshot_save(s_wide_fbo[li],
+                s_wide_as[li] > 0 ? s_wide_as[li] : s_out_scale,
+                (int)sides);
         }
+        s_msnap_saved_seq = s_wide_last_mseq;
     }
     if (!s_native_surface_enabled && s_force_present_remaining <= 0 &&
         s_last_present_path == GL_PRES_WIDE &&
@@ -11813,10 +11909,32 @@ void gl_renderer_present_vram(int disp_x, int disp_y, int w, int h, int linear,
  * resolution controller stepping (otherwise it stays pinned at the ceiling). */
 void gl_renderer_note_external_present(void) { dyn_after_present(); }
 
-int gl_renderer_present_wide_fbo(int disp_x, int disp_y, int disp_h, int linear) {
-    int r = present_wide_fbo_impl(disp_x, disp_y, disp_h, linear);
+static int gl_renderer_present_wide_fbo_facts(int disp_x, int disp_y, int disp_h,
+                                               int linear, int scene_base,
+                                               int scene_live, int scene_valid,
+                                               int disp_valid) {
+    if (rth_record_mode()) {
+        /* The caller falls back to the CPU path on 0: answer from the mirror. */
+        if (!s_ctx || !s_raster_ok || !rth_mirror_wide_present_ok(disp_x)) return 0;
+        const int32_t a[8] = { disp_x, disp_y, disp_h, linear,
+                               scene_base, scene_live, scene_valid, disp_valid };
+        if (rth_record_present(RTH_PRESENT_WIDE, 8, a)) {
+            dyn_after_present();
+            return 1;
+        }
+        gl_rth_acquire("present_oversize");
+    }
+    int r = present_wide_fbo_impl(disp_x, disp_y, disp_h, linear,
+                                  scene_base, scene_live, scene_valid, disp_valid);
     dyn_after_present();
     return r;
+}
+
+int gl_renderer_present_wide_fbo(int disp_x, int disp_y, int disp_h, int linear) {
+    int sb, sl, sv, dv;
+    present_wide_facts(disp_x, &sb, &sl, &sv, &dv);
+    return gl_renderer_present_wide_fbo_facts(disp_x, disp_y, disp_h, linear,
+                                              sb, sl, sv, dv);
 }
 
 static const GpuRenderBackend GL_BACKEND = {
@@ -12067,7 +12185,8 @@ static void rth_present_payload(uint16_t op, const uint8_t *p) {
     if (op == RTH_PRESENT_VRAM)
         gl_renderer_present_vram(a[0], a[1], a[2], a[3], a[4], a[5]);
     else
-        (void)gl_renderer_present_wide_fbo(a[0], a[1], a[2], a[3]);
+        (void)gl_renderer_present_wide_fbo_facts(a[0], a[1], a[2], a[3],
+                                                 a[4], a[5], a[6], a[7]);
     s_rth_ov.valid = 0;
 }
 

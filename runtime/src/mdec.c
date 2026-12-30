@@ -26,6 +26,11 @@ extern uint64_t s_frame_count;
  * present rates hash equal. MDEC_NEVER_DECODED = no colour decode yet. */
 #define MDEC_NEVER_DECODED ((uint64_t)0 - 1000u)
 static uint64_t mdec_last_color_decode_cycle = MDEC_NEVER_DECODED;
+/* Geometry of the most recent colour decode: battle spell/effect streams are
+ * 128x120 (64 macroblocks, 32768 bytes) while authored 4:3 cinematics are
+ * 256x224+ (>=224 macroblocks, >=114688 bytes). Used to keep MDEC effects in
+ * native-wide mode instead of pillarboxing them like FMV. */
+static uint32_t mdec_last_color_macroblocks = 0;
 /* Monotonic colour-frame count: the enhanced-FMV player's clock. Guest-side
  * only (reset with the machine); never saved. */
 static uint64_t mdec_color_decode_total = 0;
@@ -694,6 +699,7 @@ static void execute_decode(void) {
     /* FMV detector: stamp colour (15/24-bit) decodes only — streamed video.
      * The 4/8-bit luma path above is texture decompression, not video. */
     mdec_last_color_decode_cycle = psx_cycle_count;
+    mdec_last_color_macroblocks = mdec.decode_macroblocks;
     mdec_color_decode_total++;
     trace_event(MDEC_EVT_DECODE_DONE, mdec.output_size);
 }
@@ -783,6 +789,14 @@ int mdec_recently_active(uint32_t within_frames) {
     if (psx_cycle_count < mdec_last_color_decode_cycle)
         return 0;
     return (psx_cycle_count - mdec_last_color_decode_cycle) <= window;
+}
+
+/* True iff the most recent colour MDEC decode was a full-screen cinematic
+ * frame (>= 128 macroblocks). 128x120 battle/spell effects decode as 64
+ * macroblocks and must not trigger FMV pillarboxing. */
+int mdec_last_color_is_cinematic(uint32_t within_frames) {
+    return mdec_recently_active(within_frames) &&
+           mdec_last_color_macroblocks >= 128u;
 }
 
 uint64_t mdec_color_decode_count(void) { return mdec_color_decode_total; }
