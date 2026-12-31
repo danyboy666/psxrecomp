@@ -6088,6 +6088,17 @@ static void handle_ws_margin_diag(int id, const char *json)
     send_line(buf);
 }
 
+/* ws_wide_trace: ring of recent wide-margin/snapshot events from the GL
+ * renderer (clear/mark/save/refill), to diagnose black-margin poisoning. */
+static void handle_ws_wide_trace(int id, const char *json)
+{
+    (void)json;
+    extern int ws_wide_trace_dump(char *buf, int cap);
+    static char tmp[49152];
+    (void)ws_wide_trace_dump(tmp, (int)sizeof tmp);
+    send_fmt("{\"id\":%d,\"ok\":true,\"trace\":%s}", id, tmp);
+}
+
 /* cdrom_pause_latency pct=<10..1000>: live A/B for the Pause(0x09) INT2
  * completion window. 100 = Beetle-derived baseline. Read-only when pct is
  * omitted. Lets us tune the streamed-file-boundary race without relaunching. */
@@ -16230,6 +16241,7 @@ static const CmdEntry s_commands[] = {
     { "event_hook",        handle_event_hook },
     { "cdrom_nudge",       handle_cdrom_nudge },
     { "ws_margin_diag",    handle_ws_margin_diag },
+    { "ws_wide_trace",     handle_ws_wide_trace },
     { "dma_state",         handle_dma_state },
     { "dma_trace_dump",    handle_dma_trace_dump },
     { "dma_trace_clear",   handle_dma_trace_clear },

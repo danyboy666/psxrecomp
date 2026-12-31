@@ -4963,6 +4963,71 @@ static void parse_vertex(uint32_t word, int32_t* x, int32_t* y) {
     *y = sign_extend((word >> 16) & 0x7FFu, 11);
 }
 
+/* Battle-start shatter transition: a full-screen grid of semi-transparent
+ * textured triangles (GP0 0x26/0x27) is drawn from the captured 4:3 frame over
+ * a black fill, then the triangles scatter. Authored 4:3, it leaves the 16:9
+ * reveal margins black (and its shard bboxes wrongly mark those margins as
+ * valid, so the snapshot refill skips them). Detect the full-screen triangle
+ * grid per frame; once detected, stretch each grid triangle's X about the
+ * display centre by (W+extra)/W so the whole shatter fills the wide frame.
+ * Other primitives of the frame (the battle scene already rendering under the
+ * shatter) are left untouched. */
+#define WS_SHARD_MIN_TRIS 64
+static uint32_t ws_shard_cur_frame = 0xFFFFFFFFu;
+static int ws_shard_cur_n = 0;
+static int ws_shard_cur_minx = 0, ws_shard_cur_maxx = 0;
+static int ws_shard_cur_miny = 0, ws_shard_cur_maxy = 0;
+static uint32_t ws_shard_prev_frame = 0xFFFFFFFEu;
+static int ws_shard_prev_ok = 0;
+/* Frame in which the game drew a full-screen 0x62 mono-rect overlay (the
+ * battle-start/END transition uses this before its 0x26 shard grid). */
+static uint32_t ws_shard_overlay_frame = 0xFFFFFFFEu;
+
+static void ws_shard_note(uint8_t opcode) {
+    if (opcode < 0x26 || opcode > 0x27) return;
+    uint32_t f = (uint32_t)s_frame_count;
+    if (f != ws_shard_cur_frame) {
+        int W = (int)ws_disp_w(), H = (int)ws_disp_h();
+        int ok = ws_shard_cur_frame != 0xFFFFFFFFu && ws_native_wide_active() &&
+                 ws_shard_cur_n >= WS_SHARD_MIN_TRIS &&
+                 ws_shard_cur_minx <= 16 && ws_shard_cur_maxx >= W - 16 &&
+                 ws_shard_cur_miny <= 16 && ws_shard_cur_maxy >= (H * 3) / 4;
+        ws_shard_prev_ok = ok;
+        ws_shard_prev_frame = ws_shard_cur_frame;
+        ws_shard_cur_frame = f;
+        ws_shard_cur_n = 0;
+        ws_shard_cur_minx = ws_shard_cur_miny = 0x7FFFFFFF;
+        ws_shard_cur_maxx = ws_shard_cur_maxy = -0x7FFFFFFF;
+    }
+    for (int i = 0; i < 3; i++) {
+        int32_t x, y;
+        parse_vertex(gp0_cmd_buf[1 + i * 2], &x, &y);
+        if (x < ws_shard_cur_minx) ws_shard_cur_minx = x;
+        if (x > ws_shard_cur_maxx) ws_shard_cur_maxx = x;
+        if (y < ws_shard_cur_miny) ws_shard_cur_miny = y;
+        if (y > ws_shard_cur_maxy) ws_shard_cur_maxy = y;
+    }
+    ws_shard_cur_n++;
+}
+
+static int ws_shard_stretch_active(void) {
+    if (!ws_native_wide_active() || ws_nw_extra() <= 0) return 0;
+    uint32_t f = (uint32_t)s_frame_count;
+    if (ws_shard_overlay_frame == f) return 1;
+    return ws_shard_prev_ok && ws_shard_prev_frame != 0xFFFFFFFEu &&
+           f - ws_shard_prev_frame <= 4u;
+}
+
+static void ws_nw_stretch_x(int32_t *vx, int n) {
+    int32_t W = ws_disp_w(), extra = ws_nw_extra();
+    if (W <= 0 || extra <= 0) return;
+    int32_t cx = ws_disp_x() + W / 2;
+    for (int i = 0; i < n; i++) {
+        int32_t d = vx[i] - cx;
+        vx[i] = cx + (d * (W + extra) + (d >= 0 ? W / 2 : -W / 2)) / W;
+    }
+}
+
 extern int gte_geometry_correction_enabled(void);
 static int s_texture_correction_enabled = 0;
 static int s_native_wide_projection_correction = 0;
@@ -5802,7 +5867,11 @@ static void gp0_exec_textured_tri(void) {
     set_tpage_from_poly(tpage_word);   /* latches even for size-rejected polys */
     if (gpu_triangle_rejected(vx, vy, 0, 1, 2)) return;
     ws_auto_ui_transform_part(vx, vy, 3);
-
+    {
+        uint8_t tri_op = (uint8_t)(gp0_cmd_buf[0] >> 24);
+        if ((tri_op == 0x26 || tri_op == 0x27) && ws_shard_stretch_active())
+            ws_nw_stretch_x(vx, 3);
+    }
     ws_nw_hud_shift_vertices(vx, 3);
     for (int i = 0; i < 3; i++) {
         vx[i] += draw_offset_x;
@@ -6122,6 +6191,9 @@ static void gp0_exec_mono_rect(void) {
     int h = (gp0_cmd_buf[2] >> 16) & 0xFFFFu;
     if (w > 1023) w = 1023;
     if (h > 511)  h = 511;
+    if (((gp0_cmd_buf[0] >> 24) & 0xFFu) == 0x62u &&
+        x0 <= 4 && y0 <= 4 && w >= (int)ws_disp_w() - 4 && h >= 192)
+        ws_shard_overlay_frame = (uint32_t)s_frame_count;
     if (ws_local_viewport_divider(x0, y0, x0 + w, y0 + h, color, semi_trans)) {
         gr_wide_disable_target();
         gr_set_semi_transparency(0, (int)semi_transparency);
@@ -7655,6 +7727,7 @@ static void gp0_execute_command(void) {
         ws_census_record(opcode, cvx, cvy);
         ws_note_overhang(opcode);   /* 2D-only-scene classifier world signal */
         ws_note_backdrop(opcode);   /* ...and its finite-backdrop veto */
+        ws_shard_note(opcode);      /* battle-start shatter grid detection */
     }
 
     /* Categorize for diagnostics */
