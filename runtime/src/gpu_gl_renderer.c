@@ -1052,6 +1052,9 @@ static uint8_t  s_wide_mvalid[WIDE_MAX_SURF];
 static uint8_t  s_wide_cvalid[WIDE_MAX_SURF];
 static uint64_t s_wide_mlseq[WIDE_MAX_SURF];
 static uint64_t s_wide_mrseq[WIDE_MAX_SURF];
+static uint32_t s_wide_mlframe[WIDE_MAX_SURF];
+static uint32_t s_wide_mrframe[WIDE_MAX_SURF];
+static uint32_t s_wide_live_frame = 0;
 static uint64_t s_wide_mseq = 0;
 static uint64_t s_wide_last_mseq = 0;
 static int      s_wide_last_mi = -1;
@@ -1059,6 +1062,7 @@ static uint8_t  s_wide_last_msides = 0;
 static uint8_t  s_msnap_sides = 0;
 static uint64_t s_msnap_saved_seq = 0;
 static uint64_t s_msnap_lseq = 0, s_msnap_rseq = 0;
+static uint32_t s_msnap_lframe = 0, s_msnap_rframe = 0;
 static int      s_wide_black_suspect = 0;
 /* One-present-delayed margin snapshot storage (defined/used by the margin
  * snapshot helpers below; declared early so the full-screen overlay path can
@@ -1111,8 +1115,11 @@ static void wide_margin_state_reset(void) {
         s_wide_cvalid[i] = 1;
         s_wide_mlseq[i] = 0;
         s_wide_mrseq[i] = 0;
+        s_wide_mlframe[i] = 0;
+        s_wide_mrframe[i] = 0;
         s_wide_ov_frame[i] = 0;
     }
+    s_wide_live_frame = 0;
     s_wide_mseq = 0;
     s_wide_last_mseq = 0;
     s_wide_last_mi = -1;
@@ -1121,6 +1128,8 @@ static void wide_margin_state_reset(void) {
     s_msnap_saved_seq = 0;
     s_msnap_lseq = 0;
     s_msnap_rseq = 0;
+    s_msnap_lframe = 0;
+    s_msnap_rframe = 0;
     s_wide_black_suspect = 0;
     s_wtr_n = 0; s_wtr_w = 0;
 }
@@ -1130,7 +1139,8 @@ static void wide_margin_clear(int i, uint8_t sides) {
     s_wide_mvalid[i] &= (uint8_t)~sides;
     if (s_wide_last_mi == i) s_wide_last_msides &= (uint8_t)~sides;
 }
-static void wide_margin_mark(int i, int x0, int y0, int x1, int y1, int owner) {
+static void wide_margin_mark(int i, int x0, int y0, int x1, int y1,
+                             int owner, int live_scene) {
     if (i < 0 || i >= WIDE_MAX_SURF || g_wide_w <= 0) return;
     int native_w = g_wide_w - 2 * g_wide_off;
     if (native_w <= 0) return;
@@ -1138,6 +1148,8 @@ static void wide_margin_mark(int i, int x0, int y0, int x1, int y1, int owner) {
     if (y0 < ylo) y0 = ylo;
     if (y1 > yhi) y1 = yhi;
     if (y1 <= y0 || x1 <= 0 || x0 >= g_wide_w) return;
+    uint32_t f = (uint32_t)s_frame_count;
+    if (live_scene) s_wide_live_frame = f;
     /* Center content evidence (for distinguishing an intentional full-screen
      * black fade from a 4:3-only repaint that needs the last live margins). */
     if (owner == 0 && x1 > g_wide_off && x0 < g_wide_off + native_w &&
@@ -1155,8 +1167,14 @@ static void wide_margin_mark(int i, int x0, int y0, int x1, int y1, int owner) {
     s_wide_last_mi = i;
     s_wide_last_msides = hit;
     s_wide_last_mseq = ++s_wide_mseq;
-    if (hit & 1u) s_wide_mlseq[i] = s_wide_last_mseq;
-    if (hit & 2u) s_wide_mrseq[i] = s_wide_last_mseq;
+    if (hit & 1u) {
+        s_wide_mlseq[i] = s_wide_last_mseq;
+        if (live_scene) s_wide_mlframe[i] = f;
+    }
+    if (hit & 2u) {
+        s_wide_mrseq[i] = s_wide_last_mseq;
+        if (live_scene) s_wide_mrframe[i] = f;
+    }
 }
 
 static void wst_add(int i, int x0, int y0, int x1, int y1) {
@@ -1210,7 +1228,7 @@ static void wst_note_draw(GLuint fbo, const float *v, int n, int stride,
     }
     int bx0 = (int)floorf(lo) + dx - 2, by0 = (int)floorf(ylo) - 2;
     int bx1 = (int)ceilf(hi) + dx + 3, by1 = (int)ceilf(yhi) + 3;
-    if (!check) wide_margin_mark(i, bx0, by0, bx1, by1, owner);
+    if (!check) wide_margin_mark(i, bx0, by0, bx1, by1, owner, 1);
     if (check) return;
     wst_add(i, bx0, by0, bx1, by1);
 }
@@ -5616,14 +5634,21 @@ static void wide_flat_rect_direct(int wx, int y, int ww, int h, uint16_t c, int 
         int black = ((c & 0x7FFFu) == 0);
         /* Full-width translucent/fade overlay (e.g. the battle-result EXP/fade
          * frames copy a 4:3 image then tint the whole screen with a full-width
-         * semi-transparent black mono rect): restore the margins this frame's
-         * black clear wiped from the last good snapshot BEFORE tinting, so the
-         * overlay darkens live wide margins in lockstep with the centre
-         * instead of leaving black side bars. Opaque black (semi < 0) keeps
-         * its clear/invalidate role. */
+         * semi-transparent black mono rect): when no live wide scene is
+         * drawing, restore the margins this frame's black clear wiped from the
+         * last good snapshot BEFORE tinting, so the overlay darkens live wide
+         * margins in lockstep with the centre. If a live wide scene IS being
+         * drawn (e.g. the cave fade-in transition still marking live cave
+         * geometry while the game ramps a subtract overlay), do not paste the
+         * previous scene's snapshot over it; just draw the overlay across the
+         * live margins. Opaque black (semi < 0) keeps its clear/invalidate
+         * role. */
         if (full && (!black || semi >= 0)) {
             uint8_t missing = 0;
-            if (mi >= 0 && s_msnap_valid && s_msnap_fbo) {
+            uint32_t tf = (uint32_t)s_frame_count;
+            int live_wide = s_wide_live_frame != 0 &&
+                            tf - s_wide_live_frame <= 3u;
+            if (!live_wide && mi >= 0 && s_msnap_valid && s_msnap_fbo) {
                 missing = (uint8_t)((~s_wide_mvalid[mi]) & 3u & s_msnap_sides);
                 if (missing) {
                     int dstS = s_wide_as[mi] > 0 ? s_wide_as[mi] : s_out_scale;
@@ -5639,7 +5664,7 @@ static void wide_flat_rect_direct(int wx, int y, int ww, int h, uint16_t c, int 
             ws_wtr_log(10, mi, (int)c & 0x7FFF, semi);
             ws_wtr_log(11, mi, missing, s_msnap_sides);
             if (mi >= 0) s_wide_ov_frame[mi] = (uint32_t)s_frame_count;
-            wide_margin_mark(mi, wx, y, wx + ww, y + h, 0);
+            wide_margin_mark(mi, wx, y, wx + ww, y + h, 0, 0);
         } else if (black) {
             /* Full-screen opaque black backdrop layer: do not count it as live
              * margin content or snapshot it (paused battle-result frames draw a
@@ -5650,7 +5675,7 @@ static void wide_flat_rect_direct(int wx, int y, int ww, int h, uint16_t c, int 
             ws_wtr_log(8, mi, 0, 0);
             s_wide_black_suspect = 1;
         } else {
-            wide_margin_mark(mi, wx, y, wx + ww, y + h, 0);
+            wide_margin_mark(mi, wx, y, wx + ww, y + h, 0, 0);
         }
     }
     float r = ((c & 0x1F) << 3) / 255.0f;
@@ -7816,6 +7841,8 @@ static GLuint wide_fbo_for(int base_x) {
             s_wide_cvalid[i] = 1;
             s_wide_mlseq[i] = 0;
             s_wide_mrseq[i] = 0;
+            s_wide_mlframe[i] = 0;
+            s_wide_mrframe[i] = 0;
             s_wide_ov_frame[i] = 0;
             return s_wide_fbo[i];
         }
@@ -11264,10 +11291,20 @@ static int wide_margin_side_black(GLuint fbo, int S, int left) {
     if (m <= 0 || W <= 0 || H <= 0) return 0;
     const int xs[2] = { left ? m / 4 : W - m / 4,
                         left ? (3 * m) / 4 : W - (3 * m) / 4 };
-    const int ys[2] = { H / 4, (3 * H) / 4 };
+    /* Sample the active draw rows, not global VRAM quarters: VRAM_H is 512
+     * while the displayed band is one 224-row field, so VRAM_H/4 and 3H/4 land
+     * outside the active band / in mostly empty cave margins and falsely call
+     * a live partial margin all-black. */
+    int ya = s_area_y1, yb = s_area_y2 + 1;
+    if (yb <= ya) { ya = 0; yb = VRAM_H; }
+    if (ya < 0) ya = 0;
+    if (yb > VRAM_H) yb = VRAM_H;
+    int ys[4];
+    for (int i = 0; i < 4; i++)
+        ys[i] = ((ya + (int)((long long)(2 * i + 1) * (yb - ya) / 8)) * S);
     p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, fbo);
     int all_black = 1;
-    for (int iy = 0; iy < 2 && all_black; iy++) {
+    for (int iy = 0; iy < 4 && all_black; iy++) {
         for (int ix = 0; ix < 2 && all_black; ix++) {
             uint8_t px[4] = { 1, 1, 1, 1 };
             glReadPixels(xs[ix], ys[iy], 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
@@ -11297,8 +11334,14 @@ static void margin_snapshot_save(GLuint src_fbo, int srcS, int sides) {
         s_msnap_scale = srcS;
     }
     wide_copy_margins_from_scaled(src_fbo, srcS, s_msnap_fbo, s_msnap_scale, sides & 3);
-    if (sides & 1) s_msnap_lseq = (mi >= 0 && mi < WIDE_MAX_SURF) ? s_wide_mlseq[mi] : 0;
-    if (sides & 2) s_msnap_rseq = (mi >= 0 && mi < WIDE_MAX_SURF) ? s_wide_mrseq[mi] : 0;
+    if (sides & 1) {
+        s_msnap_lseq = (mi >= 0 && mi < WIDE_MAX_SURF) ? s_wide_mlseq[mi] : 0;
+        s_msnap_lframe = (mi >= 0 && mi < WIDE_MAX_SURF) ? s_wide_mlframe[mi] : 0;
+    }
+    if (sides & 2) {
+        s_msnap_rseq = (mi >= 0 && mi < WIDE_MAX_SURF) ? s_wide_mrseq[mi] : 0;
+        s_msnap_rframe = (mi >= 0 && mi < WIDE_MAX_SURF) ? s_wide_mrframe[mi] : 0;
+    }
     s_msnap_sides |= (uint8_t)(sides & 3);
     s_msnap_valid = 1;
 }
@@ -11448,14 +11491,27 @@ static int present_wide_fbo_impl(int disp_x, int disp_y, int disp_h, int linear,
         /* A side needs the snapshot when this surface's own margin paint is
          * older than what the snapshot holds (e.g. the battle frame is drawn
          * into the work base while the displayed base still carries the last
-         * overworld margins), or when the side was never painted / was wiped. */
-        if (s_msnap_sides & 1u) {
-            if (disp_idx < 0 || !(disp_mvalid & 1u) ||
-                s_wide_mlseq[disp_idx] < s_msnap_lseq) need |= 1u;
-        }
-        if (s_msnap_sides & 2u) {
-            if (disp_idx < 0 || !(disp_mvalid & 2u) ||
-                s_wide_mrseq[disp_idx] < s_msnap_rseq) need |= 2u;
+         * overworld margins), or when the side was never painted / was wiped.
+         * Snapshot sides are only valid to refill from when a live scene
+         * painted them recently: this blocks stale margins across scene
+         * transitions/load gaps and during live interior scenes whose margins
+         * are intentionally black. Battle EXP/result/fade margins are refilled
+         * directly by the full-width overlay path in wide_flat_rect_direct,
+         * not here. */
+        {
+            uint32_t f = (uint32_t)s_frame_count;
+            int l_fresh = s_msnap_lframe != 0 &&
+                f - s_msnap_lframe <= 3u;
+            int r_fresh = s_msnap_rframe != 0 &&
+                f - s_msnap_rframe <= 3u;
+            if ((s_msnap_sides & 1u) && l_fresh) {
+                if (disp_idx < 0 || !(disp_mvalid & 1u) ||
+                    s_wide_mlseq[disp_idx] < s_msnap_lseq) need |= 1u;
+            }
+            if ((s_msnap_sides & 2u) && r_fresh) {
+                if (disp_idx < 0 || !(disp_mvalid & 2u) ||
+                    s_wide_mrseq[disp_idx] < s_msnap_rseq) need |= 2u;
+            }
         }
         if (!need)
             ws_margin_diag_note(WS_MD_REFILL_SKIP_RECENT, (int)disp_x, 0);
