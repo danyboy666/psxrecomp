@@ -5634,21 +5634,30 @@ static void wide_flat_rect_direct(int wx, int y, int ww, int h, uint16_t c, int 
         int black = ((c & 0x7FFFu) == 0);
         /* Full-width translucent/fade overlay (e.g. the battle-result EXP/fade
          * frames copy a 4:3 image then tint the whole screen with a full-width
-         * semi-transparent black mono rect): when no live wide scene is
-         * drawing, restore the margins this frame's black clear wiped from the
-         * last good snapshot BEFORE tinting, so the overlay darkens live wide
-         * margins in lockstep with the centre. If a live wide scene IS being
-         * drawn (e.g. the cave fade-in transition still marking live cave
-         * geometry while the game ramps a subtract overlay), do not paste the
-         * previous scene's snapshot over it; just draw the overlay across the
-         * live margins. Opaque black (semi < 0) keeps its clear/invalidate
-         * role. */
+         * semi-transparent black mono rect): when the CURRENT surface's
+         * margins were not just painted by a live scene draw, restore the
+         * margins this frame's black clear wiped from the last good snapshot
+         * BEFORE tinting, so the overlay darkens live wide margins in lockstep
+         * with the centre (battle start/end fades). If the current surface's
+         * margins ARE live this frame (e.g. the cave fade-in transition
+         * marking live cave geometry while the game ramps a subtract overlay),
+         * do not paste the previous scene's snapshot over it; just draw the
+         * overlay across the live margins. Using the per-surface frame (not
+         * the global live-scene frame) keeps battle overlap frames restoring.
+         * Opaque black (semi < 0) keeps its clear/invalidate role. */
         if (full && (!black || semi >= 0)) {
             uint8_t missing = 0;
             uint32_t tf = (uint32_t)s_frame_count;
-            int live_wide = s_wide_live_frame != 0 &&
-                            tf - s_wide_live_frame <= 3u;
-            if (!live_wide && mi >= 0 && s_msnap_valid && s_msnap_fbo) {
+            int live_margins = 0;
+            if (mi >= 0) {
+                uint8_t mv = s_wide_mvalid[mi];
+                int lf = (mv & 1u) && s_wide_mlframe[mi] != 0 &&
+                         tf - s_wide_mlframe[mi] <= 3u;
+                int rf = (mv & 2u) && s_wide_mrframe[mi] != 0 &&
+                         tf - s_wide_mrframe[mi] <= 3u;
+                live_margins = lf || rf;
+            }
+            if (!live_margins && mi >= 0 && s_msnap_valid && s_msnap_fbo) {
                 missing = (uint8_t)((~s_wide_mvalid[mi]) & 3u & s_msnap_sides);
                 if (missing) {
                     int dstS = s_wide_as[mi] > 0 ? s_wide_as[mi] : s_out_scale;
